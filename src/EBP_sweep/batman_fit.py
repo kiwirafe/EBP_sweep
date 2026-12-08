@@ -330,7 +330,7 @@ def fit_global_eclipse_shape(pooled_times, pooled_fluxes, pooled_fluxerrs, poole
 
 		out_dir = config.fig_path(os.path.join(config.FIG_ECLIPSEFIT_DIR, f'TIC{tic_id[4:]}'))
 		os.makedirs(out_dir, exist_ok=True)
-		fig.savefig(os.path.join(out_dir, f'TIC{tic_id[4:]}_AllEclipseFit_{ecl_type}_P{P_bat.n:.4f}.jpg'), dpi=150, bbox_inches='tight')
+		fig.savefig(os.path.join(out_dir, f'TIC{tic_id[4:]}_AllEclipseFit_{ecl_type}_P{result_values["P"]:.4f}.jpg'), dpi=150, bbox_inches='tight')
 		plt.close(fig)
 
 	if pooled_visits is not None:
@@ -539,6 +539,15 @@ def get_batman_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ec
 	observed_eclipse_time_errs_batman = []
 	shift_limit = 0.15 * P
 	epoch_fits = []  # (times, fluxes, model_times, model_flux, t0_fit, t0_err)
+ 
+	for param in ['dur', 'rp']:
+		stderr = shape_params[param].stderr
+
+		if stderr is None:
+			print(f"\t [WARNING] {tic_id}, {ecl_type}: "
+				f"Invalid global fitting uncertainty for {param} ({stderr}).")
+			return 0, 0, 0, 0, None
+    
 	global_shape_params = dict(	W=ufloat(shape_params['dur'].value, shape_params['dur'].stderr),
 								D=ufloat(shape_params['rp'].value, shape_params['rp'].stderr) ** 2,
 								b=ufloat(shape_params['b'].value, shape_params['b'].stderr) if shape_params['b'].stderr not in [0, None] else ufloat(shape_params['b'].value, 0),

@@ -177,7 +177,7 @@ def get_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ecl_type,
 
     if np.all(np.isnan( eclipse_test_times)):
         config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-        return 0, 0, 0, 0
+        return 0, 0
     epoch_fits_hd = []
     epoch_fits_cc = []
     valid_T_preds = []
@@ -292,11 +292,16 @@ def get_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ecl_type,
 
                         result = minner.minimize(method='leastsq')
                         best_t0_err = result.params['t0'].stderr
+                        
+                        if best_t0_err is None:
+                            print(f"\t [WARNING] {tic_id}, {ecl_type} eclipse at {T_pred:.6f}: "
+                                    f"Invalid folding uncertainty ({best_t0_err}). Using 5 minutes.")
+                            best_t0_err = 5 / (24 * 60)
 
                         observed_eclipse_time_errs['fold'].append(best_t0_err)
 
                     except Exception:
-                        observed_eclipse_time_errs['fold'].append((5 / (24 * 60)))  # set to 3minutes
+                        observed_eclipse_time_errs['fold'].append((5 / (24 * 60)))  # set to 5 minutes
 
                 local_times_arrays.append(local_times)
                 local_fluxes_arrays.append(local_fluxes)
@@ -366,21 +371,33 @@ def get_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ecl_type,
 
         egress_unphased = unphased_eclipse_lc[egress_inner_index:egress_outer_index] - unphased_eclipse_lc[ingress_outer_index]
         egress_fluxes = fluxes_sorted[egress_inner_index:egress_outer_index]
+        
+        degree = 2
+        try:
+            # Ingress spline
+            n_points = len(ingress_unphased)
+            if n_points < 2 * degree + 3:
+                raise ValueError(f"Insufficient ingress data points ({n_points})")
 
-        if len(ingress_unphased) < 1 or len(egress_unphased) < 1:
+            n_knots = max(5, min(30, n_points // 10))
+            n_knots = min(n_knots, n_points - (degree + 1))
+
+            ingress_spline = LSQUnivariateSpline(ingress_unphased, ingress_fluxes, t=np.linspace(     ingress_unphased[degree + 1], ingress_unphased[-(degree + 1)], n_knots), k=degree, check_finite=True)
+
+            n_points = len(egress_unphased)
+            if n_points < 2 * degree + 3:
+                raise ValueError(f"Insufficient egress data points ({n_points})")
+
+            n_knots = max(5, min(30, n_points // 10))
+            n_knots = min(n_knots, n_points - (degree + 1))
+
+            egress_spline = LSQUnivariateSpline(egress_unphased, egress_fluxes, t=np.linspace(     egress_unphased[degree + 1], egress_unphased[-(degree + 1)], n_knots), k=degree, check_finite=True)
+
+        except ValueError as e:
+            print(f"\t [WARNING]: {tic_id}, {ecl_type}: "
+                f"Ingress/egress spline fitting failed. "
+                f"{str(e).splitlines()[0]}")
             return 0, 0
-
-        n_points = len(ingress_unphased)
-        n_knots = max(5, min(30, n_points // 10))
-        max_knots = n_points - (degree + 1)
-        n_knots = min(n_knots, max_knots)
-        ingress_spline = LSQUnivariateSpline(ingress_unphased, ingress_fluxes, t=np.linspace(ingress_unphased[degree + 1], ingress_unphased[-(degree + 1)], n_knots), k=degree)
-
-        n_points = len(egress_unphased)
-        n_knots = max(5, min(30, n_points // 10))
-        max_knots = n_points - (degree + 1)
-        n_knots = min(n_knots, max_knots)
-        egress_spline = LSQUnivariateSpline(egress_unphased, egress_fluxes, t=np.linspace(egress_unphased[degree + 1], egress_unphased[-(degree + 1)], n_knots), k=degree)
 
         center_offset = (eclipse_cut * P) - unphased_eclipse_lc[ingress_outer_index]
 
@@ -605,25 +622,27 @@ def compute_eclipse_times(tic_id, ecl_dict, epoch_width=0.2, methods=['hd', 'fol
         bat_pri, bat_pri_err, indv_shape_params, global_shape_params, valid_batman_Tpreds = get_batman_eclipse_times(*kwargs_pri, 'pri', epoch_width)
         pri_times['batman'] = bat_pri
         pri_errs['batman'] = bat_pri_err
-        P_bat = global_shape_params['P']
-        if verbose:
-            print(f"\tP_bat (pri) = {P_bat:.7f} days")
-
+        
         if bat_pri == 0:
             config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
             return None
+        
+        P_bat = global_shape_params['P']
+        if verbose:
+            print(f"\tP_bat (pri) = {P_bat:.7f} days")
 
         print('Fitting secondary eclipses with batman model...')
         bat_sec, bat_sec_err, indv_shape_params_sec, global_shape_params_sec, valid_batman_Tpreds_sec = get_batman_eclipse_times(*kwargs_sec, 'sec', epoch_width)
         sec_times['batman'] = bat_sec
         sec_errs['batman'] = bat_sec_err
-        P_bat_sec = global_shape_params_sec['P']
-        if verbose:
-            print(f"\tP_bat (sec) = {P_bat_sec:.7f} days")
-
+        
         if bat_sec == 0:
             config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
             return None
+        
+        P_bat_sec = global_shape_params_sec['P']
+        if verbose:
+            print(f"\tP_bat (sec) = {P_bat_sec:.7f} days")
 
         if indv_shape_params!=0 and indv_shape_params_sec!=0:
             plot_shape_variation(tic_id,indv_shape_params,global_shape_params,indv_shape_params_sec,global_shape_params_sec)
@@ -634,16 +653,18 @@ def compute_eclipse_times(tic_id, ecl_dict, epoch_width=0.2, methods=['hd', 'fol
     else:
         valid_batman_Tpreds = None
         valid_batman_Tpreds_sec = None
-
+    
     ecl_times, ecl_times_err = get_eclipse_times(*kwargs_pri, 'pri', valid_batman_Tpreds, methods=methods)
-    # if ecl_times['hd'] == 0:
-    #     config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-    #     return None
+    if ecl_times == 0:
+        print(f"\t [ERROR] Failed to obtain primary eclipse times for {tic_id}.")
+        config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
+        return None
 
     ecl_times_sec, ecl_times_err_sec = get_eclipse_times(*kwargs_sec, 'sec', valid_batman_Tpreds_sec, methods=methods)
-    # if ecl_times_sec['hd'] == 0:
-    #     config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-    #     return None
+    if ecl_times_sec == 0:
+        print(f"\t [ERROR] Failed to obtain secondary eclipse times for {tic_id}.")
+        config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
+        return None
 
     pri_times.update(ecl_times)
     sec_times.update(ecl_times_sec)

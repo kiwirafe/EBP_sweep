@@ -98,7 +98,7 @@ def make_pdf(tic_id, P_primary, primP_err, P_secondary, secP_err, flat_lc, prima
     # Output File
     out_dir = config.fig_path(config.FIG_DVSUMMARY_DIR)
     os.makedirs(out_dir, exist_ok=True)
-    pdf.output(os.path.join(out_dir, f'TIC{tic_id[4:]}_dv_wErr.pdf'), 'F')
+    pdf.output(os.path.join(out_dir, f'TIC{tic_id[4:]}_dv_wErr.pdf'))
 
 
 def create_DV_summary_pdf(tic_id,
