@@ -268,6 +268,9 @@ def fit_global_eclipse_shape(pooled_times, pooled_fluxes, pooled_fluxerrs, poole
 				if 'Could not estimate error-bars' not in result.message and 'variable did not affect the fit' not in result.message:
 					break
 
+	if not result.success:
+		raise RuntimeError(f"Global eclipse fit did not converge: {result.message}")
+
 	result_values = {k: result.params[k].value for k in ('t0', 'P', 'rp', 'dur', 'b', 'u1', 'u2', 'Aev')}
 	if pooled_visits is not None:
 		result_values.update({f'offset_{i}': result.params[f'offset_{i}'].value for i in range(n_visits)})
@@ -397,10 +400,11 @@ def fit_epoch_t0(local_times, local_fluxes, local_fluxerrs, T_pred, period, shap
 			user_data=(prior['b'].value, 3*prior['b'].stderr) if prior['b'].stderr not in [None, 0] else None)
 
 	params.add('P', value=prior['P'].value, vary=False)
-	params.add('u1', value=prior['u1'].value, vary=exp_time*24*60 <= 5, min=0, max=2,  #vary u1 if sampling is fine enough
-			user_data=(prior['u1'].value, 1 * prior['u1'].stderr) if exp_time*24*60 <= 5 else None)
-	params.add('u2', value=prior['u2'].value, vary=exp_time*24*60 <= 5, min=-1, max=1,  #vary if sampling is fine enough
-			user_data=(prior['u2'].value, 1 * prior['u2'].stderr) if exp_time*24*60 <= 5 else None)
+	for name, lower, upper in (('u1', 0, 2), ('u2', -1, 1)):
+		stderr = prior[name].stderr
+		vary = exp_time*24*60 <= 5 and stderr is not None and np.isfinite(stderr) and stderr > 0
+		params.add(name, value=prior[name].value, vary=vary, min=lower, max=upper,
+				user_data=(prior[name].value, stderr) if vary else None)
 
 	result = minimize(residual, params, args=(model, local_times, local_fluxes, local_fluxerrs),
 					   method='leastsq', nan_policy='omit')
@@ -461,35 +465,32 @@ def get_batman_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ec
 	local_sector_arrays = []
 	valid_T_preds = []
 
-	for T_pred in pdgrm_results.transit_times:
-
-		mask = abs(eclipse_lc.time.value - T_pred) <= eclipse_cut * P
-		if not np.any(mask):
+	for T_pred in np.unique(pdgrm_results.transit_times):
+		mask = ((abs(eclipse_lc.time.value - T_pred) <= eclipse_cut * P)
+				& np.isfinite(eclipse_lc.flux.value))
+		local_times = np.asarray(eclipse_lc.time.value[mask], dtype=float)
+		local_fluxes = np.asarray(eclipse_lc.flux.value[mask], dtype=float)
+		local_sector = np.asarray(eclipse_lc.sector[mask])
+		local_times, indices = np.unique(local_times, return_index=True)
+		local_fluxes, local_sector = local_fluxes[indices], local_sector[indices]
+		mask_left = local_times < T_pred
+		mask_right = local_times > T_pred
+		if np.sum(mask_left) < 2 or np.sum(mask_right) < 2:
 			continue
-		local_exptime = mode(np.diff(eclipse_lc.time.value[mask])).mode
+		local_exptime = mode(np.diff(local_times)).mode
 		local_expected_npts = 2 * eclipse_cut * P / local_exptime
-		mask_left = eclipse_lc.time.value[mask] < T_pred
-		mask_right = eclipse_lc.time.value[mask] > T_pred
-
 		ingress_coverage = np.sum(mask_left) / local_expected_npts
 		egress_coverage = np.sum(mask_right) / local_expected_npts
-
-		if (np.sum(mask_left) > 1) & (np.sum(mask_right) > 1) & (ingress_coverage >= 0.10) & (egress_coverage >= 0.10):
-
-			local_times = eclipse_lc.time.value[mask]
-			local_fluxes = eclipse_lc.flux.value[mask]
-			# local_fluxerrs = eclipse_lc.flux_err.value[mask]
-			local_fluxerrs = np.ones_like(local_fluxes) * get_lc_noise_level(local_fluxes)
-			local_sector = eclipse_lc.sector[mask]
-			if np.all(np.isnan(local_fluxes)):
-				continue
-
-			gd_pts = np.isfinite(local_fluxes)
-			local_times_arrays.append(local_times[gd_pts])
-			local_fluxes_arrays.append(local_fluxes[gd_pts])
-			local_fluxerrs_arrays.append(local_fluxerrs[gd_pts])
-			local_sector_arrays.append(local_sector[gd_pts])
-			valid_T_preds.append(T_pred)
+		if ingress_coverage < 0.10 or egress_coverage < 0.10:
+			continue
+		noise = get_lc_noise_level(local_fluxes)
+		if not np.isfinite(noise) or noise <= 0:
+			continue
+		local_times_arrays.append(local_times)
+		local_fluxes_arrays.append(local_fluxes)
+		local_fluxerrs_arrays.append(np.full_like(local_fluxes, noise))
+		local_sector_arrays.append(local_sector)
+		valid_T_preds.append(T_pred)
 
 	if len(local_times_arrays) < 2:
 		return 0, 0, 0, 0, None
@@ -499,7 +500,7 @@ def get_batman_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ec
 	pooled_fluxerrs = np.concatenate(local_fluxerrs_arrays)
 	pooled_sectors = np.concatenate(local_sector_arrays)
 
-	noneclipse_flux = np.nanmedian(phased_lc.flux).value
+	noneclipse_flux = np.nanmedian(phased_lc.flux.value)
 	depth_guess = max(noneclipse_flux - np.nanmin(pooled_fluxes), 1e-4)
 	rp = np.sqrt(depth_guess)
 	dur = getattr(pdgrm_results, 'duration', 0.1 * P)
@@ -531,9 +532,8 @@ def get_batman_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ec
 		else:
 			shape_params_df.to_csv(csv_path, mode='a', header=False)
 		
-	except Exception:
-		raise RuntimeError(f"Global eclipse shape fitting failed for TIC {tic_id} {ecl_type} eclipses. Check the light curve and parameters.")
-		# return 0, 0, 0, 0
+	except Exception as exc:
+		raise RuntimeError(f"Global eclipse shape fitting failed for TIC {tic_id} {ecl_type} eclipses: {exc}") from exc
 
 	observed_eclipse_times_batman = []
 	observed_eclipse_time_errs_batman = []
@@ -543,7 +543,7 @@ def get_batman_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ec
 	for param in ['dur', 'rp']:
 		stderr = shape_params[param].stderr
 
-		if stderr is None:
+		if stderr is None or not np.isfinite(stderr) or stderr <= 0:
 			print(f"\t [WARNING] {tic_id}, {ecl_type}: "
 				f"Invalid global fitting uncertainty for {param} ({stderr}).")
 			return 0, 0, 0, 0, None
@@ -573,28 +573,32 @@ def get_batman_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ec
 			fit_params = result.params
 			t0_fit = fit_params['t0'].value
 			t0_err = fit_params['t0'].stderr
-			indv_shape_params['W'].append(ufloat(fit_params['dur'].value, fit_params['dur'].stderr))
-			indv_shape_params['D'].append(ufloat(fit_params['rp'].value, fit_params['rp'].stderr) ** 2)
-			indv_shape_params['b'].append(ufloat(fit_params['b'].value, fit_params['b'].stderr))
-			if t0_err is None:
-				raise ValueError("no stderr")
-		except Exception:
-			t0_fit = np.nan
-			t0_err = np.nan
-			bestfit_time = np.full_like(local_fluxes, np.nan)
-			bestfit_model = np.full_like(local_fluxes, np.nan)
+			if not result.success or t0_err is None or not np.isfinite(t0_err) or t0_err <= 0 or not np.isfinite(t0_fit):
+				raise ValueError("Invalid BATMAN midpoint or timing uncertainty.")
+		except Exception as exc:
+			print(f"\t [WARNING] {tic_id}, {ecl_type}, batman at {T_pred:.6f}: {exc}")
+			continue
 
-		if np.isfinite(t0_err):# and t0_err < 30/(24*60):  # only consider eclipse times with errors less than 30 minutes
-			observed_eclipse_times_batman.append(np.float64(t0_fit))
-			observed_eclipse_time_errs_batman.append(np.float64(t0_err))
-			valid_batman_Tpreds.append(t0_fit)
-			epoch_fits.append((local_times, local_fluxes, bestfit_time, bestfit_model, t0_fit, t0_err))
-
+		# Timing success does not require every nuisance shape parameter to have
+		# a covariance estimate. Use zero only for fixed parameters; NaN for an
+		# unavailable uncertainty on a varied parameter.
+		for key, param in (('W', 'dur'), ('D', 'rp'), ('b', 'b')):
+			fit_param = fit_params[param]
+			stderr = fit_param.stderr if fit_param.stderr is not None else (np.nan if fit_param.vary else 0)
+			value = ufloat(fit_param.value, stderr)
+			indv_shape_params[key].append(value**2 if key == 'D' else value)
+		observed_eclipse_times_batman.append(np.float64(t0_fit))
+		observed_eclipse_time_errs_batman.append(np.float64(t0_err))
+		valid_batman_Tpreds.append(t0_fit)
+		epoch_fits.append((local_times, local_fluxes, bestfit_time, bestfit_model, t0_fit, t0_err))
 
 	print(f"{len(valid_batman_Tpreds)} with sufficient datapoints")
-	if len(observed_eclipse_times_batman) < 2:
+	if not observed_eclipse_times_batman:
 		return 0, 0, 0, 0, None
 
-	save_epoch_fits_pdf(tic_id, P, epoch_fits, ecl_type, 'batman')
+	try:
+		save_epoch_fits_pdf(tic_id, P, epoch_fits, ecl_type, 'batman')
+	except Exception as exc:
+		print(f"\t [WARNING] {tic_id}, {ecl_type}: BATMAN diagnostic PDF failed: {exc}")
 
 	return observed_eclipse_times_batman, np.array(observed_eclipse_time_errs_batman), indv_shape_params, global_shape_params, valid_batman_Tpreds

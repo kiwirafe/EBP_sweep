@@ -21,6 +21,10 @@ def main(argv=None):
                              help="Mask outlier points during light-curve cleaning.")
     run_parser.add_argument("--skip-sectors", nargs="+", type=int, default=(),
                              help="Sector numbers to exclude, e.g. --skip-sectors 19 20.")
+    run_parser.add_argument("--disable-batman", action="store_true",
+                             help="Skip BATMAN and use TLS predictions for classical timing methods.")
+    run_parser.add_argument("--disable-refinement", action="store_true",
+                             help="Run BATMAN separately without refining classical timing windows.")
     run_parser.add_argument("--no-plots", action="store_true", help="Skip saving diagnostic plots.")
     run_parser.add_argument("--no-summary", action="store_true", help="Skip saving the PDF summary.")
 
@@ -32,6 +36,8 @@ def main(argv=None):
             quality_bitmask=args.quality_bitmask,
             mask_outliers=args.mask_outliers,
             skip_sectors=args.skip_sectors,
+            disable_batman=args.disable_batman,
+            disable_refinement=args.disable_refinement,
             make_plots=not args.no_plots,
             make_summary=not args.no_summary,
         )

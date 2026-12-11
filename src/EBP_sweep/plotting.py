@@ -212,21 +212,22 @@ def plot_method_comparison(tic_id, obs_pri, obs_sec, err_pri, err_sec, methods,
             ax = axes[row, col]
             style = METHOD_STYLE.get(method, dict(color='0.4', marker='o'))
 
-            obs = np.asarray(obs_list[col])
-            err_min = np.asarray(err_list[col]) * 24 * 60
-            cyc = np.round((obs - obs[0]) / Pref)
-            OC = (obs - (obs[0] + Pref * cyc)) * 24 * 60
-
-            ax.errorbar(obs, OC, yerr=err_min, fmt=style['marker'], color=style['color'],
-                        ecolor=style['color'], markeredgecolor='k', mew=0.4, ms=5,
-                        capsize=2, alpha=0.85, linestyle='none')
             ax.axhline(0, color='gray', linestyle='dashed', linewidth=1)
-            if red_chi2[col] is None:
-                ax.text(0.05, 0.05, f"$\\sigma$={stds[col]:.2f} min", 
-                        transform=ax.transAxes,fontsize=8, color='0.3', va='bottom', ha='left')
+            if np.isfinite(stds[col]):
+                obs = np.asarray(obs_list[col])
+                err_min = np.asarray(err_list[col]) * 24 * 60
+                cyc = np.round((obs - Tref) / Pref)
+                OC = (obs - (Tref + Pref * cyc)) * 24 * 60
+                ax.errorbar(obs, OC, yerr=err_min, fmt=style['marker'], color=style['color'],
+                            ecolor=style['color'], markeredgecolor='k', mew=0.4, ms=5,
+                            capsize=2, alpha=0.85, linestyle='none')
+                label_text = f"$\\sigma$={stds[col]:.2f} min, n={len(obs)}"
+                if red_chi2[col] is not None:
+                    label_text += f", $\\chi^2_{{\\mathrm{{red}}}}$={red_chi2[col]:.2f}"
             else:
-                ax.text(0.05, 0.05, f"$\\sigma$={stds[col]:.2f} min, $\\chi^2_\\mathrm{{red}}$={red_chi2[col]:.2f}", 
-                        transform=ax.transAxes,fontsize=8, color='0.3', va='bottom', ha='left')
+                label_text = 'Not eligible for O-C'
+            ax.text(0.05, 0.05, label_text, transform=ax.transAxes, fontsize=8,
+                    color='0.3', va='bottom', ha='left')
             ax.grid(alpha=0.3)
 
             if row == 0:

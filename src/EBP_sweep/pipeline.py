@@ -68,6 +68,11 @@ class EclipsingBinaryTarget:
     epoch_width : float, optional
         Width (in units of P) of the per-epoch window used by the batman
         fitting method. Default 0.2.
+    disable_batman : bool, optional
+        Skip BATMAN entirely, even if it is listed in methods. Default False.
+    disable_refinement : bool, optional
+        Keep BATMAN as a comparison method but use TLS centres for classical
+        timing methods. Default False.
     verbose : bool, optional
         Whether to print progress messages. Default True. 
 
@@ -102,7 +107,8 @@ class EclipsingBinaryTarget:
 
     def __init__(self, tic_id, quality_bitmask='hardest', mask_outliers=False, bkg_clip_sigma=2,
                  sector_bounds=(None, None), methods=['hd', 'fold', 'cc', 'gress', 'batman'], 
-                 epoch_width=0.2, get_single_best_method=True, verbose=True, skip_sectors=()):
+                 epoch_width=0.2, get_single_best_method=True, verbose=True, skip_sectors=(),
+                 disable_batman=False, disable_refinement=False):
         
         self.tic_id = tic_id
         self.quality_bitmask = quality_bitmask
@@ -112,6 +118,8 @@ class EclipsingBinaryTarget:
             assert m in ['hd', 'fold', 'cc', 'gress', 'batman'], \
                 f"Method {m} is not recognized. Must be one of ['hd', 'fold', 'cc', 'gress', 'batman']."
         self.epoch_width = epoch_width
+        self.disable_batman = disable_batman
+        self.disable_refinement = disable_refinement
 
         self.good_lc = None
         self.P_TLS = None
@@ -154,6 +162,8 @@ class EclipsingBinaryTarget:
     def __setstate__(self, state):
         """Restore a target from a pickled state."""
         self.__dict__.update(state)
+        self.__dict__.setdefault("disable_batman", False)
+        self.__dict__.setdefault("disable_refinement", False)
 
     def download(self):
         """Download and clean the light curve. Returns True on success."""
@@ -181,14 +191,22 @@ class EclipsingBinaryTarget:
 
     def compute_timing(self):
         """Compute eclipse times with all configured methods. Returns True on success."""
+        self.oc = None
+        self.methods_used = None
+        self.obs_pri = self.obs_sec = self.err_pri = self.err_sec = None
+        self.eclipse_params = {}
         result = timing.compute_eclipse_times(
-            self.tic_id, self.eclipses, epoch_width=self.epoch_width, methods=self.methods,verbose=self.verbose)
+            self.tic_id, self.eclipses, epoch_width=self.epoch_width, methods=self.methods,
+            verbose=self.verbose, disable_batman=self.disable_batman,
+            disable_refinement=self.disable_refinement)
         if result is None:
             return False
         (self.obs_pri, self.obs_sec, self.err_pri, self.err_sec), self.methods_used = result
         if 'batman' in self.methods_used:
-            self.eclipse_params = {}
-            self.eclipse_params["pri"], self.eclipse_params["sec"] = io.read_global_eclipse_params(self.tic_id)
+            try:
+                self.eclipse_params["pri"], self.eclipse_params["sec"] = io.read_global_eclipse_params(self.tic_id)
+            except (OSError, KeyError, ValueError) as exc:
+                print(f"\t [WARNING] {self.tic_id}: could not read BATMAN shape parameters: {exc}")
         return True
 
     def compute_oc(self):
@@ -200,6 +218,7 @@ class EclipsingBinaryTarget:
                 self.get_single_best_method, verbose=self.verbose)
             return True
         except Exception as e:
+            self.oc = None
             if self.verbose:
                 print(f"Error computing O-C: {e}")
             return False
@@ -331,7 +350,8 @@ def run_target(tic_id, quality_bitmask='hard',**kwargs):
 
     Convenience wrapper around :class:`EclipsingBinaryTarget`. Additional
     keyword arguments (`mask_outliers`, `methods`, `epoch_width`,
-    `make_plots`, `make_summary`) are forwarded appropriately.
+    `disable_batman`, `disable_refinement`, `make_plots`, `make_summary`)
+    are forwarded appropriately.
 
     Returns
     -------

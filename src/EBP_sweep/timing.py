@@ -13,6 +13,7 @@ below alongside these four.
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from lmfit import Minimizer, Parameters
@@ -25,897 +26,673 @@ from .plotting import save_epoch_fits_pdf, plot_shape_variation, plot_method_com
 from .utils import estimate_time_uncertainty, find_nearest, get_lc_noise_level, select_best_index
 
 
-def get_t0_err_shift(local_times, local_fluxes, local_fluxerrs, T_pred, P, spline, shift_limit, best_shift, ingress_shift, gress=False):
+CLASSICAL_METHODS = ('hd', 'fold', 'cc', 'gress')
+TIMING_METHODS = (*CLASSICAL_METHODS, 'batman')
+
+
+def _float_array(values):
+    """Convert numeric or masked light-curve columns to float arrays."""
+    values = getattr(values, 'value', values)
+    if np.ma.isMaskedArray(values):
+        return np.ma.asarray(values, dtype=float).filled(np.nan)
+    if hasattr(values, 'filled'):
+        values = values.filled(np.nan)
+    return np.asarray(values, dtype=float)
+
+
+def prepare_eclipse_windows(eclipse_lc, P, eclipse_test_times):
+    """Extract clean, chronological windows shared by the four classical methods.
+
+    The window half-width and coverage cuts are unchanged: 0.1P for P >= 4 d,
+    otherwise 0.2P, with at least two points and 10% of the full expected
+    window count on each side. Cadence and coverage are measured after removing
+    non-finite rows and duplicate observation times.
     """
-    Estimate the timing error for a given eclipse shift.
+    times, fluxes, fluxerrs = (_float_array(col) for col in
+                               (eclipse_lc.time, eclipse_lc.flux, eclipse_lc.flux_err))
+    if times.ndim != 1 or times.shape != fluxes.shape or times.shape != fluxerrs.shape:
+        raise ValueError("Time, flux and flux error arrays must be aligned and one-dimensional.")
 
-    Parameters
-    -----------
-    local_times: array-like
-        The local times of the observations.
-    local_fluxes: array-like
-        The local fluxes of the observations.
-    local_fluxerrs: array-like
-        The errors in the local fluxes.
-    T_pred: float
-        The predicted time of the eclipse.
-    P: float
-        The orbital period.
-    spline: callable
-        The spline model of the eclipse.
-    shift_limit: float
-        The maximum allowed shift.
-    best_shift: float
-        The best-fit shift.
-    ingress_shift: float
-        The ingress shift.
-    gress: bool, optional
-        Whether to consider the egress. Default is False.
+    good = np.isfinite(times) & np.isfinite(fluxes) & np.isfinite(fluxerrs)
+    times, fluxes, fluxerrs = times[good], fluxes[good], fluxerrs[good]
+    times, indices = np.unique(times, return_index=True)
+    fluxes, fluxerrs = fluxes[indices], fluxerrs[indices]
+    half_width = (0.1 if P >= 4 else 0.2) * P
+    windows = []
+    for T_pred in np.unique(_float_array(eclipse_test_times)):
+        if not np.isfinite(T_pred):
+            continue
+        mask = abs(times - T_pred) <= half_width
+        local_times, local_fluxes, local_fluxerrs = times[mask], fluxes[mask], fluxerrs[mask]
+        n_left = np.sum(local_times < T_pred)
+        n_right = np.sum(local_times > T_pred)
+        if n_left < 2 or n_right < 2:
+            continue
+        cadence = mode(np.diff(local_times)).mode
+        expected_npts = 2 * half_width / cadence
+        ingress_coverage = n_left / expected_npts
+        egress_coverage = n_right / expected_npts
+        if ingress_coverage < 0.1 or egress_coverage < 0.1:
+            continue
+        windows.append(dict(T_pred=T_pred, times=local_times, fluxes=local_fluxes,
+                            fluxerrs=local_fluxerrs, cadence=cadence,
+                            expected_npts=expected_npts, ingress_coverage=ingress_coverage,
+                            egress_coverage=egress_coverage))
+    return windows
 
-    Returns
-    -------
-    float
-        The estimated timing error.
-    """
 
-    def shift_residuals(params, time, flux, flux_err, T_pred, P, spline, shift_limit, ingress_shift, gress=False):
+def _noise_level(fluxes):
+    noise = get_lc_noise_level(fluxes)
+    if not np.isfinite(noise) or noise <= 0:
+        raise ValueError("Invalid local flux noise estimate.")
+    return noise
 
-        shift = params['shift'].value
 
-        if gress is False:
-            shift_time = time - T_pred + (0.1 * P) - shift
-        else:
-            shift_time = time - T_pred - shift + ingress_shift
+def _interpolate_window(window):
+    times, fluxes = window['times'], window['fluxes']
+    new_times = np.linspace(times[0], times[-1], 10000)
+    return new_times, interp1d(times, fluxes)(new_times)
 
-        mask = (shift_time > shift_time[0] + shift_limit) & (shift_time < shift_time[-1] - shift_limit)
 
-        shifted_time = shift_time[mask]
+def _check_measurement(t0, t0_err):
+    if t0_err is None or not np.isfinite(t0_err) or t0_err <= 0 or not np.isfinite(t0):
+        raise ValueError("Invalid eclipse midpoint or timing uncertainty.")
 
-        model_flux = spline(shifted_time)
 
-        data_flux = flux[mask]
-        data_err = flux_err[mask]
-
-        resid = (data_flux - model_flux) / data_err
-
-        return resid
-
-    params = Parameters()
-    params.add('shift', value=best_shift, min=-shift_limit, max=shift_limit)
-
-    minner = Minimizer(shift_residuals, params, fcn_args=(local_times, local_fluxes, local_fluxerrs, T_pred, P, spline, shift_limit, ingress_shift),
-                       nan_policy='omit')
-
-    result = minner.minimize(method='leastsq')
-    best_t0_err = result.params['shift'].stderr 
-
-    return min(best_t0_err, shift_limit)
+def time_half_depth(window, noneclipse_flux):
+    """Estimate one eclipse midpoint from its two half-depth crossings."""
+    T_pred = window['T_pred']
+    new_times, new_fluxes = _interpolate_window(window)
+    half_depth = (noneclipse_flux + np.min(new_fluxes)) / 2
+    crossings, errors = [], []
+    noise = _noise_level(window['fluxes'])
+    for mask in (new_times < T_pred, new_times > T_pred):
+        times, fluxes = new_times[mask], new_fluxes[mask]
+        if not np.min(fluxes) <= half_depth <= np.max(fluxes):
+            raise ValueError("Half-depth crossing not observed on both sides.")
+        _, crossing, _ = find_nearest(times, fluxes, half_depth)
+        crossings.append(crossing)
+        errors.append(estimate_time_uncertainty(times, fluxes,
+                                                np.full_like(fluxes, noise), half_depth))
+    t0 = np.mean(crossings)
+    t0_err = 0.5 * np.sqrt(errors[0]**2 + errors[1]**2)
+    return t0, t0_err, new_times, new_fluxes
 
 
 def fold_residuals(params, time, flux, fluxerr_value):
-    """
-    Fold the flux around the predicted mid-eclipse time and compute the residuals.
-
-    Parameters
-    ----------
-    params: lmfit.Parameters
-        The parameters containing the predicted mid-eclipse time 't0'.
-    time: array-like
-        The observation times.
-    flux: array-like
-        The observed fluxes.
-    fluxerr_value: float
-        The flux error value.
-
-    Returns
-    -------
-    array-like
-        The folded residuals.
-    """
-
-    t0 = params['t0'].value
-
-    delta_t = time - t0
-
-    mask_pos = delta_t >= 0
-    mask_neg = delta_t <= 0
-
-    t_pos = delta_t[mask_pos]
-    t_neg = -delta_t[mask_neg]
-    f_pos = flux[mask_pos]
-    f_neg = flux[mask_neg]
-
+    """Compare the reflected ingress and egress on their overlapping support."""
+    delta_t = time - params['t0'].value
+    mask_pos, mask_neg = delta_t >= 0, delta_t <= 0
+    t_pos, t_neg = delta_t[mask_pos], -delta_t[mask_neg]
+    f_pos, f_neg = flux[mask_pos], flux[mask_neg]
+    if len(t_pos) < 2 or len(t_neg) < 2:
+        raise ValueError("Insufficient data on either side of folding midpoint.")
     interp_neg = interp1d(t_neg, f_neg, bounds_error=False, fill_value='extrapolate')
     interp_pos = interp1d(t_pos, f_pos, bounds_error=False, fill_value='extrapolate')
-
     t_grid = np.linspace(0, min(t_neg.max(), t_pos.max()), 100)
+    return (interp_pos(t_grid) - interp_neg(t_grid)) / fluxerr_value
 
-    f_neg_interp = interp_neg(t_grid)
-    f_pos_interp = interp_pos(t_grid)
 
-    data_err = np.ones_like(f_pos_interp) * fluxerr_value
-    resid = (f_pos_interp - f_neg_interp) / data_err
+def time_folding(window):
+    """Estimate one eclipse midpoint from ingress/egress symmetry."""
+    T_pred = window['T_pred']
+    new_times, new_fluxes = _interpolate_window(window)
+    shift_limit = 0.05
+    t_min = max(T_pred - shift_limit, new_times[1])
+    t_max = min(T_pred + shift_limit, new_times[-2])
+    candidate_midpoints = np.linspace(t_min, t_max, 1000)
+    best_error = np.inf
+    best_midpoint = np.nan
+    for t0 in candidate_midpoints:
+        delta_t = new_times - t0
+        mask_pos, mask_neg = delta_t >= 0, delta_t <= 0
+        t_pos, t_neg = delta_t[mask_pos], -delta_t[mask_neg]
+        if len(t_pos) < 2 or len(t_neg) < 2:
+            continue
+        interp_model = interp1d(t_neg, new_fluxes[mask_neg], bounds_error=False,
+                                fill_value='extrapolate')
+        error = np.mean((new_fluxes[mask_pos] - interp_model(t_pos))**2)
+        if error < best_error:
+            best_error, best_midpoint = error, t0
 
-    return resid
+    if not np.isfinite(best_midpoint):
+        raise ValueError("No valid folding midpoint.")
+    params = Parameters()
+    params.add('t0', value=best_midpoint, min=t_min, max=t_max)
+    minner = Minimizer(fold_residuals, params,
+                       fcn_args=(new_times, new_fluxes, _noise_level(window['fluxes'])),
+                       nan_policy='omit')
+    result = minner.minimize(method='leastsq')
+    if not result.success:
+        raise ValueError("Folding uncertainty fit failed.")
+    return best_midpoint, result.params['t0'].stderr, new_times, new_fluxes
+
+
+def prepare_cc_gress(windows):
+    """Normalize each window and pool it on the midpoint-relative time axis.
+
+    No full-eclipse or ingress/egress spline is fitted here: those are
+    method-specific, so a Gress template failure cannot disable CC.
+    """
+    normalized = []
+    for window in windows:
+        times = window['times'] - window['T_pred']
+        fluxes = window['fluxes']
+        trend = np.interp(times, times[[0, -1]], fluxes[[0, -1]])
+        if np.any(trend <= 0) or not np.all(np.isfinite(trend)):
+            continue
+        normalized.append(dict(window, relative_times=times, fluxes=fluxes / trend,
+                               fluxerrs=window['fluxerrs'] / trend))
+    if not normalized:
+        raise ValueError("No windows available for pooled eclipse template.")
+    times = np.concatenate([window['relative_times'] for window in normalized])
+    fluxes = np.concatenate([window['fluxes'] for window in normalized])
+    order = np.argsort(times)
+    return normalized, times[order], fluxes[order]
+
+
+def _fit_timing_spline(times, fluxes):
+    """Fit the quadratic pooled spline, with knots supported by the data."""
+    degree = 2
+    # Exact duplicate phases have the same least-squares optimum if averaged
+    # and weighted by sqrt(count); do not let them create repeated knots.
+    times, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
+    fluxes = np.bincount(inverse, weights=fluxes) / counts
+    n_points = len(times)
+    if n_points < 2 * degree + 3:
+        raise ValueError(f"Insufficient spline data points ({n_points}).")
+    n_knots = min(max(5, min(30, n_points // 10)), n_points // (degree + 1) - 1)
+    knots = np.quantile(times, np.linspace(0, 1, n_knots + 2)[1:-1])
+    return LSQUnivariateSpline(times, fluxes, t=knots, k=degree,
+                               w=np.sqrt(counts), check_finite=True)
+
+
+def _get_gress_splines(times, fluxes):
+    """Build separate ingress and egress templates using the original depth levels."""
+    minimum = np.argmin(fluxes)
+    noneclipse_flux = 1.0  # each window was normalized to its local baseline
+    half_depth = (noneclipse_flux + fluxes[minimum]) / 2
+    outer_flux = half_depth + 0.8 * (noneclipse_flux - half_depth)
+    inner_flux = half_depth - 0.8 * (noneclipse_flux - half_depth)
+    splines = []
+    for side in (slice(0, minimum), slice(minimum, None)):
+        t, f = times[side], fluxes[side]
+        if len(t) < 2 or np.min(f) > inner_flux or np.max(f) < outer_flux:
+            raise ValueError("Ingress/egress template does not cover the required depth range.")
+        outer, _, _ = find_nearest(t, f, outer_flux)
+        inner, _, _ = find_nearest(t, f, inner_flux)
+        start, end = sorted((outer, inner))
+        splines.append(_fit_timing_spline(t[start:end+1], f[start:end+1]))
+    return tuple(splines)
+
+
+def get_t0_err_shift(local_times, local_fluxes, local_fluxerrs, T_pred, P, spline,
+                     shift_limit, best_shift, ingress_shift, gress=False, center_offset=None):
+    """Estimate shift uncertainty using the same fixed support as the grid search.
+
+    ``center_offset`` allows the midpoint-relative template coordinates used
+    by the refactored methods. The legacy positional arguments still work.
+    """
+    if center_offset is None:
+        center_offset = ingress_shift if gress else (0.1 if P >= 4 else 0.2) * P
+        relative_times = local_times - T_pred + center_offset
+        mask = ((relative_times > relative_times[0] + shift_limit)
+                & (relative_times < relative_times[-1] - shift_limit))
+        relative_times = relative_times[mask]
+        local_fluxes, local_fluxerrs = local_fluxes[mask], local_fluxerrs[mask]
+    else:
+        relative_times = local_times - T_pred + center_offset
+
+    def shift_residuals(params):
+        shift = params['shift'].value
+        return (local_fluxes - spline(relative_times - shift)) / local_fluxerrs
+
+    params = Parameters()
+    params.add('shift', value=best_shift, min=-shift_limit, max=shift_limit)
+    result = Minimizer(shift_residuals, params, nan_policy='omit').minimize(method='leastsq')
+    if not result.success:
+        raise ValueError("Shift uncertainty fit failed.")
+    best_t0_err = result.params['shift'].stderr
+    _check_measurement(best_shift, best_t0_err)
+    return min(best_t0_err, shift_limit)
+
+
+def _fit_template_shift(window, spline, P):
+    """Find a shift without changing the data points used between trials."""
+    lower, upper = spline.get_knots()[[0, -1]]
+    # Preserve 0.15 d as the maximum shift. A narrow template (especially
+    # ingress/egress) cannot support that shift without extrapolation.
+    shift_limit = min(0.15, 0.25 * (upper - lower))
+    times = window['relative_times']
+    mask = (times >= lower + shift_limit) & (times <= upper - shift_limit)
+    if np.sum(mask) < 3:
+        raise ValueError("Insufficient data within template shift support.")
+    local_times, local_fluxes = window['times'][mask], window['fluxes'][mask]
+    relative_times = times[mask]
+    noise = _noise_level(window['fluxes'])
+    shifts = np.linspace(-shift_limit, shift_limit, 1000)
+    chi2s = [np.sum(((local_fluxes - spline(relative_times - shift)) / noise)**2)
+             for shift in shifts]
+    best_shift = shifts[np.argmin(chi2s)]
+    best_t0_err = get_t0_err_shift(local_times, local_fluxes, np.full_like(local_fluxes, noise),
+                                  window['T_pred'], P, spline, shift_limit, best_shift, 0,
+                                  center_offset=0)
+    return best_shift, best_t0_err, local_times, spline(relative_times - best_shift)
+
+
+def time_cross_correlation(window, P, spline):
+    """Estimate an eclipse midpoint by shifting the full-eclipse spline."""
+    shift, err, times, fluxes = _fit_template_shift(window, spline, P)
+    return window['T_pred'] + shift, err, times, fluxes
+
+
+def time_ingress_egress(window, P, splines):
+    """Estimate separate shifts on ingress and egress and average them."""
+    ingress = _fit_template_shift(window, splines[0], P)
+    egress = _fit_template_shift(window, splines[1], P)
+    t0 = window['T_pred'] + (ingress[0] + egress[0]) / 2
+    err = np.sqrt(ingress[1]**2 + egress[1]**2) / 2
+    # A NaN separator keeps the ingress and egress diagnostic lines distinct.
+    times = np.concatenate([ingress[2], [np.nan], egress[2]])
+    fluxes = np.concatenate([ingress[3], [np.nan], egress[3]])
+    return t0, err, times, fluxes
+
+
+def _save_classical_diagnostics(tic_id, P, epoch_fits, ecl_type, method):
+    label = {'hd': 'half_depth', 'cc': 'CC'}.get(method, method)
+    try:
+        save_epoch_fits_pdf(tic_id, P, epoch_fits, ecl_type, label)
+    except Exception as exc:
+        print(f"\t [WARNING] {tic_id}, {ecl_type}, {method}: diagnostic PDF failed: {exc}")
+
+
+def _run_classical_method(tic_id, P, ecl_type, method, windows, fit_epoch,
+                          verbose=True, diagnostics=None):
+    """Keep only complete successful (time, uncertainty) pairs from one method."""
+    observed, errors, epoch_fits = [], [], []
+    for window in windows:
+        try:
+            t0, t0_err, model_times, model_fluxes = fit_epoch(window)
+            _check_measurement(t0, t0_err)
+        except Exception as exc:
+            if verbose:
+                print(f"\t [WARNING] {tic_id}, {ecl_type}, {method} at {window['T_pred']:.6f}: {exc}")
+            continue
+        observed.append(float(t0))
+        errors.append(float(t0_err))
+        epoch_fits.append((window['times'], window['fluxes'], model_times, model_fluxes, t0, t0_err))
+    if verbose:
+        print(f"\t{method}: {len(observed)}/{len(windows)} {ecl_type} eclipse fits succeeded.")
+    if epoch_fits:
+        plot_args = (tic_id, P, epoch_fits, ecl_type, method)
+        if diagnostics is None:
+            _save_classical_diagnostics(*plot_args)
+        else:
+            diagnostics.append(plot_args)
+    return observed, np.asarray(errors)
 
 
 def get_eclipse_times(tic_id, phased_lc, eclipse_lc, P, pdgrm_results, ecl_type,
-                       batman_Tpreds=None, methods=['hd', 'fold', 'cc', 'gress']):
+                       batman_Tpreds=None, methods=CLASSICAL_METHODS, verbose=True, diagnostics=None):
+    """Estimate eclipse times independently with the requested classical methods.
+
+    Shared preprocessing runs once per eclipse type. An unsuccessful epoch is
+    omitted only from that method. A method-level failure omits its dictionary
+    key entirely; unrequested methods are not returned. A successful method
+    with no usable epochs returns empty arrays.
     """
-    Estimate eclipse times using various methods.
-
-    Parameters
-    ----------
-    tic_id: int
-        The TIC ID of the target.
-    phased_lc: LightCurve
-        The phased light curve.
-    eclipse_lc: LightCurve
-        The eclipse light curve.
-    P: float
-        The orbital period.
-    pdgrm_results: object
-        The periodogram results containing predicted transit times.
-    ecl_type: str
-        The type of eclipse ('pri' or 'sec').
-    methods: list of str, optional
-        The methods to use for estimating eclipse times. Default is ['hd', 'fold', 'cc', 'gress'].
-
-    Returns
-    -------
-    tuple
-        Four lists containing the observed eclipse times using different methods.
-    """
-    observed_eclipse_times = {'hd': [], 'fold': [], 'cc': [], 'gress': []}
-    observed_eclipse_time_errs = {'hd': [], 'fold': [], 'cc': [], 'gress': []}
-
-    local_times_arrays = []
-    local_fluxes_arrays = []
-    local_fluxerrs_arrays = []
-
-    eclipse_test_times = batman_Tpreds if batman_Tpreds is not None else pdgrm_results.transit_times
-
-    if np.all(np.isnan( eclipse_test_times)):
-        config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-        return 0, 0
-    epoch_fits_hd = []
-    epoch_fits_cc = []
-    valid_T_preds = []
-
-    if 'hd' in methods or 'fold' in methods:
-        print(f"Getting {ecl_type} eclipse times using half-depth and folding methods ...")
-        eclipse_cut = 0.1 if P >= 4 else 0.2
-        for T_pred in eclipse_test_times:
-            
-            mask = abs(eclipse_lc.time.value - T_pred) <= eclipse_cut * P
-            local_exptime = mode(np.diff(eclipse_lc.time.value[mask])).mode
-            local_expected_npts = 2 * eclipse_cut * P / local_exptime
-            mask_left = eclipse_lc.time.value[mask] < T_pred
-            mask_right = eclipse_lc.time.value[mask] > T_pred
-
-            ingress_coverage = np.sum(mask_left) / local_expected_npts
-            egress_coverage = np.sum(mask_right) / local_expected_npts
-
-            if (np.sum(mask_left) > 1) & (np.sum(mask_right) > 1) & (ingress_coverage >= 0.1) & (egress_coverage >= 0.1):  # Make sure there's enough data to work with
-                local_times = eclipse_lc.time.value[mask]
-                local_fluxes = eclipse_lc.flux.value[mask]
-                local_fluxerrs = eclipse_lc.flux_err.value[mask]
-
-                interp_model = interp1d(local_times, local_fluxes, bounds_error=False, fill_value='extrapolate')
-                new_times = np.linspace(local_times[0], local_times[-1], 10000)
-                new_fluxes = interp_model(new_times)
-                valid_T_preds.append(T_pred)
-
-                # Half Depth Method
-                noneclipse_flux = np.nanmedian(phased_lc.flux)
-                half_depth = (noneclipse_flux + np.nanmin(new_fluxes)) / 2
-
-                if np.all(np.isnan(new_fluxes[np.where(new_times < T_pred)])) or np.all(np.isnan(new_fluxes[np.where(new_times > T_pred)])):
-                    continue
-
-                ingress_fluxes = new_fluxes[np.where(new_times < T_pred)]
-                ingress_times = new_times[np.where(new_times < T_pred)]
-
-                half_index_ingress, half_time_ingress, half_flux_ingress = find_nearest(ingress_times, ingress_fluxes, half_depth)
-
-                egress_fluxes = new_fluxes[np.where(new_times > T_pred)]
-                egress_times = new_times[np.where(new_times > T_pred)]
-
-                half_index_egress, half_time_egress, half_flux_egress = find_nearest(egress_times, egress_fluxes, half_depth)
-
-                mid_eclipse = (half_time_ingress + half_time_egress) / 2
-                observed_eclipse_times['hd'].append(mid_eclipse)
-
-                # Get HD Uncert
-                if 'hd' in methods:
-                    try:
-                        ingress_flux_err = np.ones_like(ingress_fluxes) * get_lc_noise_level(local_fluxes)
-                        t_ingress_err = estimate_time_uncertainty(ingress_times, ingress_fluxes, ingress_flux_err, half_depth)
-
-                        egress_flux_err = np.ones_like(egress_fluxes) * get_lc_noise_level(local_fluxes)
-                        t_egress_err = estimate_time_uncertainty(egress_times, egress_fluxes, egress_flux_err, half_depth)
-
-                        mid_eclipse_time_err = 0.5 * np.sqrt(t_ingress_err**2 + t_egress_err**2)
-                        observed_eclipse_time_errs['hd'].append(mid_eclipse_time_err)
-
-                    except Exception:
-                        mid_eclipse_time_err = (5 / (24 * 60))  # set to 5minutes
-                        observed_eclipse_time_errs['hd'].append(mid_eclipse_time_err)
-
-                epoch_fits_hd.append((local_times, local_fluxes, new_times, new_fluxes, 
-                                        mid_eclipse if 'hd' in methods else None, 
-                                        mid_eclipse_time_err if 'hd' in methods else None))
-
-                # Folding Method
-                if 'fold' in methods:
-                    shift_limit = 0.05
-                    t_min, t_max = T_pred - shift_limit, T_pred + shift_limit
-                    num_trials = 1000
-                    candidate_midpoints = np.linspace(t_min, t_max, num_trials)
-
-                    best_error = np.inf
-
-                    for t0 in candidate_midpoints:
-
-                        delta_t = new_times - t0
-
-                        mask_pos = delta_t >= 0
-                        mask_neg = delta_t <= 0
-
-                        t_pos = delta_t[mask_pos]
-                        t_neg = -delta_t[mask_neg]  # flip to positive
-                        f_pos = new_fluxes[mask_pos]
-                        f_neg = new_fluxes[mask_neg]
-
-                        # Interpolate the negative side onto positive side
-                        if len(t_neg) > 0:
-                            interp_model = interp1d(t_neg, f_neg, bounds_error=False, fill_value='extrapolate')
-                            f_neg_interp = interp_model(t_pos)
-                        else:
-                            continue
-
-                        error = np.nanmean((f_pos - f_neg_interp)**2)
-
-                        if error < best_error:
-                            best_error = error
-                            best_midpoint = t0
-
-                    observed_eclipse_times['fold'].append(best_midpoint)
-
-                    # Get Folding Uncert
-                    try:
-
-                        params = Parameters()
-                        params.add('t0', value=best_midpoint, min=T_pred - shift_limit, max=T_pred + shift_limit)
-
-                        minner = Minimizer(fold_residuals, params, fcn_args=(new_times, new_fluxes, get_lc_noise_level(local_fluxes)),nan_policy='omit')
-
-                        result = minner.minimize(method='leastsq')
-                        best_t0_err = result.params['t0'].stderr
-                        
-                        if best_t0_err is None:
-                            print(f"\t [WARNING] {tic_id}, {ecl_type} eclipse at {T_pred:.6f}: "
-                                    f"Invalid folding uncertainty ({best_t0_err}). Using 5 minutes.")
-                            best_t0_err = 5 / (24 * 60)
-
-                        observed_eclipse_time_errs['fold'].append(best_t0_err)
-
-                    except Exception:
-                        observed_eclipse_time_errs['fold'].append((5 / (24 * 60)))  # set to 5 minutes
-
-                local_times_arrays.append(local_times)
-                local_fluxes_arrays.append(local_fluxes)
-                local_fluxerrs_arrays.append(local_fluxerrs)
-
-        print(f"\tSaving {len(valid_T_preds)} {ecl_type} eclipse times for half-depth and folding methods to pdf ...")
-        save_epoch_fits_pdf(tic_id, P, epoch_fits_hd, ecl_type, 'half_depth',
-                            extra_t0s=dict(folding=[observed_eclipse_times['fold'], 
-                                                    observed_eclipse_time_errs['fold']]) if 'fold' in methods else None
-                            )
-
-        eclipse_lc_time = np.concatenate((local_times_arrays))
-        eclipse_lc_flux = np.concatenate((local_fluxes_arrays))
-        eclipse_lc_flux_err = np.concatenate((local_fluxerrs_arrays))
-
-    # Cross Correlating Method
+    methods = [methods] if isinstance(methods, str) else methods
+    if any(m not in CLASSICAL_METHODS for m in methods):
+        raise ValueError(f"Classical methods must be chosen from {CLASSICAL_METHODS}.")
+    if not methods:
+        return {}, {}
+    eclipse_test_times = pdgrm_results.transit_times if batman_Tpreds is None else batman_Tpreds
+    windows = prepare_eclipse_windows(eclipse_lc, P, eclipse_test_times)
+    observed, errors = {}, {}
+    template = None
     if 'cc' in methods or 'gress' in methods:
-        print(f"Getting {ecl_type} eclipse times using Cross-Correlation and/or Ingress/Egress methods ...")
-
-        eclipse_lc_phase = ((eclipse_lc_time - pdgrm_results.T0) / P - 0.5) % 1  # Phased around 0.5
-        phases_sorted = eclipse_lc_phase[np.argsort(eclipse_lc_phase)]
-        fluxes_sorted = eclipse_lc_flux[np.argsort(eclipse_lc_phase)]
-
-        unphased_eclipse_lc = (phases_sorted - eclipse_lc_phase[0]) * P
-        initial_shift = unphased_eclipse_lc[0]
-        unphased_eclipse_lc = unphased_eclipse_lc - initial_shift
-
-        coeffs = np.polyfit([unphased_eclipse_lc[0], unphased_eclipse_lc[-1]], [fluxes_sorted[0], fluxes_sorted[-1]], 1)
-        fit = np.polyval(coeffs, unphased_eclipse_lc)
-
-        fluxes_sorted = fluxes_sorted / fit
-
-        degree = 2
-        n_points = len(unphased_eclipse_lc)
-        n_knots = max(5, min(30, n_points // 10))
-
-        # Ensure it doesn't exceed theoretical maximum knots
-        max_knots = n_points - (degree + 1)
-        n_knots = min(n_knots, max_knots)
-
-        spline = LSQUnivariateSpline(unphased_eclipse_lc, fluxes_sorted, t=np.linspace(unphased_eclipse_lc[degree + 1], unphased_eclipse_lc[-(degree + 1)], n_knots), k=degree)
-        # Ingress/ Egress Modeling Method
-
-        if np.all(np.isnan(fluxes_sorted)):
-            config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-            return 0, 0
-
-        flux_left = fluxes_sorted[:np.nanargmin(fluxes_sorted)]
-        flux_right = fluxes_sorted[np.nanargmin(fluxes_sorted):]
-
-        noneclipse_flux = np.nanmedian(phased_lc.flux).value
-
-        half_depth = (noneclipse_flux - fluxes_sorted[np.nanargmin(fluxes_sorted)]) / 2 + fluxes_sorted[np.nanargmin(fluxes_sorted)]
-        dt_outer_flux = half_depth + 0.8 * (noneclipse_flux - half_depth)
-        ingress_outer_index, _, _ = find_nearest(unphased_eclipse_lc[:np.nanargmin(fluxes_sorted)], flux_left, dt_outer_flux)
-        egress_outer_index, _, _ = find_nearest(unphased_eclipse_lc[np.nanargmin(fluxes_sorted):], flux_right, dt_outer_flux)
-
-        dt_inner_flux = half_depth - 0.8 * (noneclipse_flux - half_depth)
-        ingress_inner_index, _, _ = find_nearest(unphased_eclipse_lc[:np.nanargmin(fluxes_sorted)], flux_left, dt_inner_flux)
-        egress_inner_index, _, _ = find_nearest(unphased_eclipse_lc[np.nanargmin(fluxes_sorted):], flux_right, dt_inner_flux)
-
-        egress_inner_index = egress_inner_index + np.nanargmin(fluxes_sorted)
-        egress_outer_index = egress_outer_index + np.nanargmin(fluxes_sorted)
-
-        ingress_unphased = unphased_eclipse_lc[ingress_outer_index:ingress_inner_index] - unphased_eclipse_lc[ingress_outer_index]
-        ingress_fluxes = fluxes_sorted[ingress_outer_index:ingress_inner_index]
-
-        egress_unphased = unphased_eclipse_lc[egress_inner_index:egress_outer_index] - unphased_eclipse_lc[ingress_outer_index]
-        egress_fluxes = fluxes_sorted[egress_inner_index:egress_outer_index]
-        
-        degree = 2
         try:
-            # Ingress spline
-            n_points = len(ingress_unphased)
-            if n_points < 2 * degree + 3:
-                raise ValueError(f"Insufficient ingress data points ({n_points})")
+            template = prepare_cc_gress(windows)
+        except Exception as exc:
+            print(f"\t [WARNING] {tic_id}, {ecl_type}: CC/Gress preprocessing failed: {exc}")
 
-            n_knots = max(5, min(30, n_points // 10))
-            n_knots = min(n_knots, n_points - (degree + 1))
-
-            ingress_spline = LSQUnivariateSpline(ingress_unphased, ingress_fluxes, t=np.linspace(     ingress_unphased[degree + 1], ingress_unphased[-(degree + 1)], n_knots), k=degree, check_finite=True)
-
-            n_points = len(egress_unphased)
-            if n_points < 2 * degree + 3:
-                raise ValueError(f"Insufficient egress data points ({n_points})")
-
-            n_knots = max(5, min(30, n_points // 10))
-            n_knots = min(n_knots, n_points - (degree + 1))
-
-            egress_spline = LSQUnivariateSpline(egress_unphased, egress_fluxes, t=np.linspace(     egress_unphased[degree + 1], egress_unphased[-(degree + 1)], n_knots), k=degree, check_finite=True)
-
-        except ValueError as e:
-            print(f"\t [WARNING]: {tic_id}, {ecl_type}: "
-                f"Ingress/egress spline fitting failed. "
-                f"{str(e).splitlines()[0]}")
-            return 0, 0
-
-        center_offset = (eclipse_cut * P) - unphased_eclipse_lc[ingress_outer_index]
-
-        # Define Ingress/Egress boundaries
-
-        dt1_ingress = unphased_eclipse_lc[ingress_outer_index]
-        dt2_ingress = unphased_eclipse_lc[ingress_inner_index]
-
-        dt1_egress = unphased_eclipse_lc[egress_inner_index]
-        dt2_egress = unphased_eclipse_lc[egress_outer_index]
-        valid_T_preds = []
-
-        for T_pred in eclipse_test_times:  # Using predicted eclipse times from TLS or Batman as a starting point
-
-            mask = abs(eclipse_lc.time.value - T_pred) <= eclipse_cut * P
-            local_exptime = mode(np.diff(eclipse_lc.time.value[mask])).mode
-            local_expected_npts = 2 * eclipse_cut * P / local_exptime
-            mask_left = eclipse_lc.time.value[mask] < T_pred
-            mask_right = eclipse_lc.time.value[mask] > T_pred
-
-            ingress_coverage = np.sum(mask_left) / local_expected_npts
-            egress_coverage = np.sum(mask_right) / local_expected_npts
-
-            if (np.sum(mask_left) > 1) & (np.sum(mask_right) > 1) & (ingress_coverage >= 0.1) & (egress_coverage >= 0.1):  # Make sure there's enough data points
-
-                local_times = eclipse_lc.time.value[mask]
-                local_fluxes = eclipse_lc.flux.value[mask]
-                local_fluxerrs = eclipse_lc.flux_err.value[mask]
-                local_sector = eclipse_lc.sector[mask]
-
-                coeffs = np.polyfit([local_times[0], local_times[-1]], [local_fluxes[0], local_fluxes[-1]], 1)
-                fit = np.polyval(coeffs, local_times)
-
-                local_fluxes = local_fluxes / fit
-
-                ingress_times = local_times[np.where((local_times > local_times[0] + dt1_ingress) & (local_times < local_times[0] + dt2_ingress))]
-                ingress_fluxes = local_fluxes[np.where((local_times > local_times[0] + dt1_ingress) & (local_times < local_times[0] + dt2_ingress))]
-
-                if len(ingress_times) < 1:
+    for method in CLASSICAL_METHODS:
+        if method not in methods:
+            continue
+        try:
+            if method == 'hd':
+                noneclipse_flux = np.nanmedian(_float_array(phased_lc.flux))
+                fit_epoch = lambda window: time_half_depth(window, noneclipse_flux)
+                method_windows = windows
+            elif method == 'fold':
+                fit_epoch = time_folding
+                method_windows = windows
+            else:
+                if template is None:
                     continue
+                method_windows, times, fluxes = template
+                if method == 'cc':
+                    spline = _fit_timing_spline(times, fluxes)
+                    fit_epoch = lambda window: time_cross_correlation(window, P, spline)
+                else:
+                    splines = _get_gress_splines(times, fluxes)
+                    fit_epoch = lambda window: time_ingress_egress(window, P, splines)
+            observed[method], errors[method] = _run_classical_method(
+                tic_id, P, ecl_type, method, method_windows, fit_epoch, verbose, diagnostics)
+        except Exception as exc:
+            print(f"\t [WARNING] {tic_id}, {ecl_type}: {method} method failed: {exc}")
+    return observed, errors
 
-                egress_times = local_times[np.where((local_times > local_times[0] + dt1_egress) & (local_times < local_times[0] + dt2_egress))]
-                egress_fluxes = local_fluxes[np.where((local_times > local_times[0] + dt1_egress) & (local_times < local_times[0] + dt2_egress))]
 
-                if len(egress_times) < 1:
-                    continue
+def _refined_predictions(tls_predictions, batman_predictions, P):
+    """Replace TLS predictions by successful BATMAN fits of the same epoch.
 
-                shift_limit = 0.15
-                num_trials = 1000
-
-                shifts = np.linspace(-shift_limit, shift_limit, num_trials)
-                chi2s = []
-                chi2s_ingress = []
-                chi2s_egress = []
-
-                cut_times_array = []
-                cut_fluxes_array = []
-                model_flux_arrays = []
-
-                for shift in shifts:
-
-                    # Cross Correlation
-                    test_times = local_times - T_pred + (eclipse_cut * P) - shift
-                    cut_times = test_times[np.where((test_times > test_times[0] + shift_limit) & (test_times < test_times[-1] - shift_limit))]
-                    cut_fluxes = local_fluxes[np.where((test_times > test_times[0] + shift_limit) & (test_times < test_times[-1] - shift_limit))]
-                    model_flux = spline(cut_times)
-                    chi2 = np.sum((cut_fluxes - model_flux)**2 / get_lc_noise_level(local_fluxes)**2)
-                    cut_times_array.append(cut_times)
-                    cut_fluxes_array.append(cut_fluxes)
-                    model_flux_arrays.append(model_flux)
-                    chi2s.append(chi2)
-
-                    # Ingress/Egress Modeling
-
-                    test_times_ingress = ingress_times - T_pred + center_offset - shift
-                    test_times_egress = egress_times - T_pred + center_offset - shift
-
-                    cut_ingress_times = test_times_ingress[np.where((test_times_ingress > test_times_ingress[0] + shift_limit) & (test_times_ingress < test_times_ingress[-1] - shift_limit))]
-                    cut_ingress_fluxes = ingress_fluxes[np.where((test_times_ingress > test_times_ingress[0] + shift_limit) & (test_times_ingress < test_times_ingress[-1] - shift_limit))]
-
-                    cut_egress_times = test_times_egress[np.where((test_times_egress > test_times_egress[0] + shift_limit) & (test_times_egress < test_times_egress[-1] - shift_limit))]
-                    cut_egress_fluxes = egress_fluxes[np.where((test_times_egress > test_times_egress[0] + shift_limit) & (test_times_egress < test_times_egress[-1] - shift_limit))]
-
-                    model_flux_ingress = ingress_spline(cut_ingress_times)
-                    chi2_ingress = np.sum((cut_ingress_fluxes - model_flux_ingress)**2 / get_lc_noise_level(local_fluxes)**2)
-
-                    model_flux_egress = egress_spline(cut_egress_times)
-                    chi2_egress = np.sum((cut_egress_fluxes - model_flux_egress)**2 / get_lc_noise_level(local_fluxes)**2)
-
-                    chi2s_ingress.append(chi2_ingress)
-                    chi2s_egress.append(chi2_egress)
-
-                # CC
-                if 'cc' in methods:
-                    best_idx = np.argmin(chi2s)
-                    best_shift = shifts[best_idx]
-                    best_t0 = T_pred + best_shift
-
-                    observed_eclipse_times['cc'].append(best_t0)
-
-                    # CC Uncertainty
-
-                    try:
-                        local_fluxerrs = np.ones(len(local_fluxes)) * get_lc_noise_level(local_fluxes)
-                        best_t0_err = get_t0_err_shift(local_times, local_fluxes, local_fluxerrs, T_pred, P, spline, shift_limit, best_shift, 0, gress=False)
-
-                        observed_eclipse_time_errs['cc'].append(best_t0_err)
-
-                    except Exception:
-                        observed_eclipse_time_errs['cc'].append((5 / (24 * 60)))
-
-                epoch_fits_cc.append((local_times, local_fluxes, cut_times, model_flux, 
-                                        best_t0 if 'cc' in methods else None, 
-                                        best_t0_err if 'cc' in methods else None))
-                # Ingress/Egress
-                if 'gress' in methods:
-
-                    best_shift_ingress = shifts[np.argmin(chi2s_ingress)]
-                    best_shift_egress = shifts[np.argmin(chi2s_egress)]
-                    best_shift = (best_shift_ingress + best_shift_egress) / 2
-                    best_t0 = T_pred + best_shift
-
-                    observed_eclipse_times['gress'].append(best_t0)
-
-                    # Ingress Uncertainty
-
-                    try:
-
-                        local_fluxerrs = np.ones(len(ingress_fluxes)) * get_lc_noise_level(ingress_fluxes)
-                        best_t0_err_ingress = get_t0_err_shift(ingress_times, ingress_fluxes, local_fluxerrs, T_pred, P, ingress_spline, shift_limit, best_shift_ingress, center_offset, gress=True)
-
-                        # Egress Uncertainty
-
-                        local_fluxerrs = np.ones(len(egress_fluxes)) * get_lc_noise_level(egress_fluxes)
-                        best_t0_err_egress = get_t0_err_shift(egress_times, egress_fluxes, local_fluxerrs, T_pred, P, egress_spline, shift_limit, best_shift_egress, center_offset, gress=True)
-
-                        best_t0_err = np.sqrt(best_t0_err_ingress**2 + best_t0_err_egress**2) / 2
-
-                        observed_eclipse_time_errs['gress'].append(best_t0_err)
-                    except Exception:
-                        observed_eclipse_time_errs['gress'].append((5 / (24 * 60)))
-
-                valid_T_preds.append(T_pred)
-        print(f"\tObtained {len(valid_T_preds)} {ecl_type} eclipse times for Cross-Correlation and Ingress/Egress methods...")
-        save_epoch_fits_pdf(tic_id, P, epoch_fits_cc, ecl_type, 'CC',
-                            extra_t0s=dict(gress=[observed_eclipse_times['gress'], 
-                                                    observed_eclipse_time_errs['gress']]) if 'gress' in methods else None
-                            )
-        
-    # return observed_eclipse_times, observed_eclipse_times_folding, observed_eclipse_times_cc, observed_eclipse_times_gress, np.array(observed_eclipse_time_errs_hd), np.array(observed_eclipse_time_errs_fold), np.array(observed_eclipse_time_errs_cc), np.array(observed_eclipse_time_errs_gress)
-    observed_eclipse_time_errs = {key: np.array(observed_eclipse_time_errs[key]) for key in observed_eclipse_time_errs}
-    return observed_eclipse_times, observed_eclipse_time_errs
-
-def compute_eclipse_times(tic_id, ecl_dict, epoch_width=0.2, methods=['hd', 'fold', 'cc', 'gress', 'batman'],
-                           return_global_eclipse_params=False,verbose=True):
+    Keep TLS predictions for missing fits; these are search centres only,
+    never substitute measurements in BATMAN's timing results.
     """
-    Compute eclipse times using various methods and return the observed times and errors.
+    predictions = _float_array(tls_predictions)
+    predictions = np.unique(predictions[np.isfinite(predictions)])
+    refined = predictions.copy()
+    for t0 in batman_predictions:
+        if len(predictions):
+            idx = np.argmin(abs(predictions - t0))
+            if abs(predictions[idx] - t0) <= 0.15 * P:
+                refined[idx] = t0
+    return refined
 
-    Parameters
-    ----------
-    tic_id : str
-        TIC ID of the target.
-    ecl_dict : dict
-        Dictionary containing phased light curves, non-eclipse light curves, periods, and TLS results for primary and secondary eclipses.
-        As returned by :func:`EBP_sweep.periods.separate_eclipses`.
-    epoch_width : float, optional
-        Width of the eclipse epoch used in batman. Default is 0.2*P to get more Ellipsoidal variation.
-        Other methods strictly use 0.1*P if P>4d or 0.2*P otherwise to avoid Ellipsoidal variation.
-    methods : list of str, optional
-        List of methods to use for eclipse time computation.
-        'hd':  half-depth method,
-        'fold': phase-folding method,
-        'cc': cross-correlation method,
-        'gress': ingress/egress cc method,
-        'batman': batman model fitting.
 
-        Default is ['hd', 'fold', 'cc', 'gress', 'batman'].
-        'hd' is always computed with 'fold' and 'cc' with 'gress'.
-        The returned per-method arrays are always ordered
-        ['hd', 'fold', 'cc', 'gress', 'batman'] regardless of the order
-        given here, so pass a subset in that relative order (e.g. omit
-        entries rather than reordering them) for the method labelling in
-        `compute_oc_and_best_period` to line up correctly.
-    return_global_eclipse_params : bool, optional
-        If True (and 'batman' is in ``methods``), return only the pooled global
-        eclipse shape parameters for the primary and secondary eclipse instead
-        of running the full per-epoch timing. Useful for reusing the TESS-derived
-        eclipse shape to fit sparse ground-based follow-up data (see also
-        :func:`EBP_sweep.io.read_global_eclipse_params`, which reads the
-        pooled shape parameters saved to disk back out, and
-        ``notebooks/Follow_up_fitting.ipynb``).
-    verbose : bool, optional
-        If True, print progress messages. Default is True.
+def _run_batman_pair(kwargs_pri, kwargs_sec, epoch_width, verbose):
+    """Run BATMAN independently on primary and secondary eclipse types."""
+    results = []
+    for args, ecl_type in ((kwargs_pri, 'pri'), (kwargs_sec, 'sec')):
+        try:
+            print(f"Fitting {ecl_type} eclipses with batman model...")
+            result = get_batman_eclipse_times(*args, ecl_type, epoch_width)
+            times, errs, _, shape, predictions = result
+            if predictions is None or not len(times):
+                raise ValueError("No usable BATMAN eclipse times.")
+            if verbose:
+                print(f"\tP_bat ({ecl_type}) = {shape['P']:.7f} days")
+            results.append(result)
+        except Exception as exc:
+            print(f"\t [WARNING] {args[0]}, {ecl_type}: BATMAN failed: {exc}")
+            results.append(None)
+    return results
 
-    Returns
-    -------
-    (observed_primary_arrays, observed_secondary_arrays,
-                primary_errs, secondary_errs), methods_used
-    or None on failure.
+
+def compute_eclipse_times(tic_id, ecl_dict, epoch_width=0.2, methods=TIMING_METHODS,
+                           return_global_eclipse_params=False, verbose=True,
+                           disable_batman=False, disable_refinement=False):
+    """Compute eclipse times with independent timing methods.
+
+    TLS predictions from ``separate_eclipses`` are always the starting point.
+    With ``disable_batman=True`` only the requested classical methods run.
+    With ``disable_refinement=True`` BATMAN runs concurrently as a separate
+    comparison method; the classical methods use the original TLS predictions. Otherwise valid
+    BATMAN times refine the corresponding TLS predictions. Missing BATMAN
+    epochs retain their TLS search centres, not substitute BATMAN timings.
+
+    A method-level failure on either eclipse type discards that method from
+    the paired output. Individual failures omit only the affected epochs.
+    Return ``((obs_pri, obs_sec, err_pri, err_sec), methods_used)`` in canonical
+    method order, or None if no timing method produced usable data. If
+    ``return_global_eclipse_params`` is True, return BATMAN's two global shape
+    dictionaries after its fits instead (None if unavailable).
     """
-    pri_times = {}
-    sec_times = {}
-    pri_errs = {}
-    sec_errs = {}
-
+    methods = [methods] if isinstance(methods, str) else methods
+    if any(m not in TIMING_METHODS for m in methods):
+        raise ValueError(f"Methods must be chosen from {TIMING_METHODS}.")
+    methods = [m for m in TIMING_METHODS if m in methods and not (m == 'batman' and disable_batman)]
+    classical = [m for m in methods if m != 'batman']
     p = ecl_dict
     if p['P_primary'] < 4:
         epoch_width = 0.25
     kwargs_pri = (tic_id, p['phased'], p['lc_nonsecondary'], p['P_primary'], p['results_primary'])
     kwargs_sec = (tic_id, p['phased'], p['lc_nonprimary'], p['P_secondary'], p['results_secondary'])
-    if isinstance(methods, str):
-        methods = [methods]
-    for m in methods:
-        if m not in ['hd', 'fold', 'cc', 'gress', 'batman']:
-            raise ValueError(f"Method {m} is not recognized. Must be one of ['hd', 'fold', 'cc', 'gress', 'batman'].")
-    bat_pri = bat_sec = []
-    bat_pri_err = bat_sec_err = []
-    
 
-    if 'batman' in methods:
-        print('Fitting primary eclipses with batman model...')
-        bat_pri, bat_pri_err, indv_shape_params, global_shape_params, valid_batman_Tpreds = get_batman_eclipse_times(*kwargs_pri, 'pri', epoch_width)
-        pri_times['batman'] = bat_pri
-        pri_errs['batman'] = bat_pri_err
-        
-        if bat_pri == 0:
-            config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-            return None
-        
-        P_bat = global_shape_params['P']
-        if verbose:
-            print(f"\tP_bat (pri) = {P_bat:.7f} days")
+    def _classical(args, ecl_type, predictions, diagnostics=None):
+        try:
+            return get_eclipse_times(*args, ecl_type, predictions, methods=classical,
+                                     verbose=verbose, diagnostics=diagnostics)
+        except Exception as exc:
+            print(f"\t [WARNING] {tic_id}, {ecl_type}: classical preprocessing failed: {exc}")
+            return {}, {}
 
-        print('Fitting secondary eclipses with batman model...')
-        bat_sec, bat_sec_err, indv_shape_params_sec, global_shape_params_sec, valid_batman_Tpreds_sec = get_batman_eclipse_times(*kwargs_sec, 'sec', epoch_width)
-        sec_times['batman'] = bat_sec
-        sec_errs['batman'] = bat_sec_err
-        
-        if bat_sec == 0:
-            config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-            return None
-        
-        P_bat_sec = global_shape_params_sec['P']
-        if verbose:
-            print(f"\tP_bat (sec) = {P_bat_sec:.7f} days")
+    def _classical_pair(predictions_pri=None, predictions_sec=None, diagnostics=None):
+        pri_times, pri_errs = _classical(kwargs_pri, 'pri', predictions_pri, diagnostics)
+        sec_times, sec_errs = _classical(kwargs_sec, 'sec', predictions_sec, diagnostics)
+        return pri_times, sec_times, pri_errs, sec_errs
 
-        if indv_shape_params!=0 and indv_shape_params_sec!=0:
-            plot_shape_variation(tic_id,indv_shape_params,global_shape_params,indv_shape_params_sec,global_shape_params_sec)
-
-
-        if return_global_eclipse_params:
-            return global_shape_params, global_shape_params_sec
+    bat_pri = bat_sec = None
+    if disable_refinement and 'batman' in methods and classical and not return_global_eclipse_params:
+        # Only numerical classical fits run in the worker. Keep all matplotlib
+        # calls on the calling thread, including BATMAN's global-fit plots.
+        diagnostics = []
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(_classical_pair, diagnostics=diagnostics)
+            bat_pri, bat_sec = _run_batman_pair(kwargs_pri, kwargs_sec, epoch_width, verbose)
+            pri_times, sec_times, pri_errs, sec_errs = future.result()
+        for plot_args in diagnostics:
+            _save_classical_diagnostics(*plot_args)
     else:
-        valid_batman_Tpreds = None
-        valid_batman_Tpreds_sec = None
-    
-    ecl_times, ecl_times_err = get_eclipse_times(*kwargs_pri, 'pri', valid_batman_Tpreds, methods=methods)
-    if ecl_times == 0:
-        print(f"\t [ERROR] Failed to obtain primary eclipse times for {tic_id}.")
+        if 'batman' in methods:
+            bat_pri, bat_sec = _run_batman_pair(kwargs_pri, kwargs_sec, epoch_width, verbose)
+        batman_ok = bat_pri is not None and bat_sec is not None
+        if return_global_eclipse_params:
+            return (bat_pri[3], bat_sec[3]) if batman_ok else None
+        predictions_pri = predictions_sec = None
+        if batman_ok and not disable_refinement:
+            predictions_pri = _refined_predictions(p['results_primary'].transit_times, bat_pri[4], p['P_primary'])
+            predictions_sec = _refined_predictions(p['results_secondary'].transit_times, bat_sec[4], p['P_secondary'])
+        pri_times, sec_times, pri_errs, sec_errs = _classical_pair(predictions_pri, predictions_sec)
+
+    batman_ok = bat_pri is not None and bat_sec is not None
+    if 'batman' in methods and not batman_ok:
+        print(f"\t [WARNING] {tic_id}: BATMAN unavailable; using TLS predictions.")
+    if batman_ok:
+        pri_times['batman'], pri_errs['batman'] = bat_pri[:2]
+        sec_times['batman'], sec_errs['batman'] = bat_sec[:2]
+        try:
+            plot_shape_variation(tic_id, bat_pri[2], bat_pri[3], bat_sec[2], bat_sec[3])
+        except Exception as exc:
+            print(f"\t [WARNING] {tic_id}: BATMAN shape variation plot failed: {exc}")
+
+    methods_used = [m for m in methods if m in pri_times and m in sec_times
+                    and (len(pri_times[m]) or len(sec_times[m]))]
+    if not methods_used:
         config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
         return None
-
-    ecl_times_sec, ecl_times_err_sec = get_eclipse_times(*kwargs_sec, 'sec', valid_batman_Tpreds_sec, methods=methods)
-    if ecl_times_sec == 0:
-        print(f"\t [ERROR] Failed to obtain secondary eclipse times for {tic_id}.")
-        config.flag_ticid(tic_id, config.MANUAL_TICIDS_LOG)
-        return None
-
-    pri_times.update(ecl_times)
-    sec_times.update(ecl_times_sec)
-    pri_errs.update(ecl_times_err)
-    sec_errs.update(ecl_times_err_sec)
-
-    obs_pri = [pri_times[k] for k in methods]
-    obs_sec = [sec_times[k] for k in methods]
-    err_pri = [pri_errs[k] for k in methods]
-    err_sec = [sec_errs[k] for k in methods]
-
-    # obs_pri = [hd_pri, fold_pri, cc_pri, gress_pri, bat_pri]
-    # obs_sec = [hd_sec, fold_sec, cc_sec, gress_sec, bat_sec]
-    # err_pri = list(errs_pri) + [bat_pri_err]
-    # err_sec = list(errs_sec) + [bat_sec_err]
-
-    # obs_pri = [ob for ob in obs_pri if list(ob) != []]
-    # obs_sec = [ob for ob in obs_sec if list(ob) != []]
-    # err_pri = [er for er in err_pri if list(er) != []]
-    # err_sec = [er for er in err_sec if list(er) != []]
-
-    return (obs_pri, obs_sec, err_pri, err_sec), methods
+    return ([pri_times[m] for m in methods_used], [sec_times[m] for m in methods_used],
+            [pri_errs[m] for m in methods_used], [sec_errs[m] for m in methods_used]), methods_used
 
 
-def compute_oc_and_best_period_old(tic_id, obs_pri, obs_sec, err_pri, err_sec, 
-                                P_primary, P_secondary, methods,verbose=True):
-    """Compute O-C arrays, select best method, and refine periods.
+def _validate_timing_series(obs, errs, P):
+    """Return arrays and distinct cycle numbers for an eligible linear fit.
 
-    Returns a dict with OC arrays, corrected periods, best indices, etc.
+    Three epochs are needed for a meaningful residual scatter after fitting
+    slope and intercept. Reject duplicate cycle assignments rather than
+    silently counting the same eclipse twice.
     """
-    P_avg = (P_primary + P_secondary) / 2
-    all_obs = obs_pri + obs_sec
-    O_Cs, cycles = [], []
-    for obs in all_obs:
-        cyc = np.round((np.array(obs) - obs[0]) / P_avg).astype(int)
-        comp = obs[0] + cyc * P_avg
-        OC = np.array(obs) - comp
-        O_Cs.append(OC)
-        cycles.append(cyc)
+    obs, errs = np.asarray(obs, dtype=float), np.asarray(errs, dtype=float)
+    if obs.ndim != 1 or obs.shape != errs.shape or len(obs) < 3:
+        raise ValueError("At least three aligned eclipse times and errors are required.")
+    if not np.all(np.isfinite(obs)) or not np.all(np.isfinite(errs) & (errs > 0)):
+        raise ValueError("Eclipse times and positive timing errors must be finite.")
+    cyc = np.round((obs - obs[0]) / P).astype(int)
+    if len(np.unique(cyc)) != len(obs):
+        raise ValueError("Duplicate eclipse cycle assignments.")
+    return obs, errs, cyc
 
-    OCs_pri, OCs_sec = O_Cs[:int(len(O_Cs) / 2)], O_Cs[int(len(O_Cs) / 2):]
 
-    def _weighted_rms_and_coeffs(obs_arr, OC_arr, errs_arr):
-        errs = np.array([5 if e == 5 / (24 * 60) else e * 24 * 60 for e in errs_arr])
+def _fit_oc_series(obs, errs, P, legacy=False):
+    obs, errs, cyc = _validate_timing_series(obs, errs, P)
+    if legacy:
+        x = obs
+        y = obs - (obs[0] + cyc * P)
+    else:
+        x = cyc
+        y = obs
+    coeffs, cov = np.polyfit(x, y, 1, w=1 / errs, cov=True)
+    res = y - np.polyval(coeffs, x)
+    wrms = np.sqrt(np.sum(res**2 / errs**2) / np.sum(1 / errs**2)) * 24 * 60
+    red_chi2 = np.sum((res / errs)**2) / (len(obs) - 2) if len(obs) > 4 else None
+    uncert = np.sqrt(cov[0, 0])
+    if not np.all(np.isfinite(coeffs)) or not np.isfinite(wrms) or not np.isfinite(uncert):
+        raise ValueError("Invalid linear ephemeris fit.")
+    return dict(wrms=wrms, coeffs=coeffs, uncert=uncert, cyc=cyc, res=res,
+                red_chi2=red_chi2, obs=obs, errs=errs)
+
+
+def _collect_oc_fits(tic_id, observations, errors, methods, P, ecl_type, verbose, legacy=False):
+    fits = []
+    for method, obs, errs in zip(methods, observations, errors):
         try:
-            coeffs, covm = np.polyfit(obs_arr, OC_arr * 24 * 60, 1, w=1 / errs, cov=True) # this fits O-c against time
-            uncert = np.sqrt(covm[0, 0])
-        except Exception:
-            coeffs = np.polyfit(obs_arr, OC_arr * 24 * 60, 1, w=1 / errs)
-            uncert = np.nan
-        fit = np.polyval(coeffs, obs_arr)
-        res = OC_arr * 24 * 60 - fit
-        wrms = np.sqrt(np.sum(res ** 2 / errs ** 2) / np.sum(1 / errs ** 2))
-        return wrms, coeffs, uncert
-
-    pri_stds, pri_coeffs, pri_uncerts = [], [], []
-    sec_stds, sec_coeffs, sec_uncerts = [], [], []
-    for i in range(len(obs_pri)):
-        ws, co, un = _weighted_rms_and_coeffs(obs_pri[i], OCs_pri[i], err_pri[i])
-        pri_stds.append(ws)
-        pri_coeffs.append(co)
-        pri_uncerts.append(un)
-
-    for i in range(len(obs_sec)):
-        ws, co, un = _weighted_rms_and_coeffs(obs_sec[i], OCs_sec[i], err_sec[i])
-        sec_stds.append(ws)
-        sec_coeffs.append(co)
-        sec_uncerts.append(un)
-
-    bi_pri = select_best_index(pri_stds)  # best index for primary method
-    bi_sec = select_best_index(sec_stds)  # best index for secondary method
-    if verbose:
-        print(f"\nBest primary method index: {bi_pri} ({methods[bi_pri]}), Best secondary method index: {bi_sec} ({methods[bi_sec]})")
-
-    # Remove trends from both OC "lines"
-    mid_coeffs = (pri_coeffs[bi_pri] + sec_coeffs[bi_sec]) / 2
-
-    pri_Pshift = (mid_coeffs - pri_coeffs[bi_pri])[0] * P_primary / (24 * 60)
-    sec_Pshift = (mid_coeffs - sec_coeffs[bi_sec])[0] * P_secondary / (24 * 60)
-
-    P_pri_new = P_primary + pri_Pshift
-    P_sec_new = P_secondary + sec_Pshift
-
-    # Correct for P in plots
-    OC_pri_corr = OCs_pri[bi_pri] * 24 * 60 - np.polyval(mid_coeffs, obs_pri[bi_pri])  # corrected O-C for primary due to period refinement
-    OC_sec_corr = OCs_sec[bi_sec] * 24 * 60 - np.polyval(mid_coeffs, obs_sec[bi_sec])  # corrected O-C for secondary due to period refinement
-
-    # Save OC Data
-    primP_err = pri_uncerts[bi_pri] # this is uncertainty in O-C vs time [in min/day] and not a period uncertainty
-    secP_err = sec_uncerts[bi_sec]
-
-    primary_data = np.column_stack((obs_pri[bi_pri], err_pri[bi_pri], OC_pri_corr, np.zeros(len(OC_pri_corr))))
-    secondary_data = np.column_stack((obs_sec[bi_sec], err_sec[bi_sec], OC_sec_corr, np.ones(len(OC_sec_corr))))
-
-    combined_data = np.vstack((primary_data, secondary_data))
-    head = "eclipse_time,eclipse_time_err,OC,flag\nflag: 0=primary, 1=secondary"
-    fmt = ['%.15f', '%.15f', '%.19f', '%d']
-    out_dir = config.data_path(config.OC_TXT_DIR)
-    os.makedirs(out_dir, exist_ok=True)
-    np.savetxt(os.path.join(out_dir, f'TIC{tic_id[4:]}_OCwErr_new.txt'), combined_data, fmt=fmt, delimiter=",", header=head)
-
-    return dict(
-        OC_pri_corr=OC_pri_corr, OC_sec_corr=OC_sec_corr,
-        P_primary_new=P_pri_new, P_secondary_new=P_sec_new,
-        best_index_primary=bi_pri, best_index_secondary=bi_sec,
-        pri_uncerts=pri_uncerts, sec_uncerts=sec_uncerts,
-        pri_stds=pri_stds, sec_stds=sec_stds,
-    )
+            fits.append(_fit_oc_series(obs, errs, P, legacy=legacy))
+        except Exception as exc:
+            if verbose:
+                print(f"\t [WARNING] {tic_id}, {ecl_type}, {method}: not eligible for O-C: {exc}")
+            fits.append(None)
+    return fits
 
 
-def compute_oc_and_best_period_new(tic_id, obs_pri, obs_sec, err_pri, err_sec, 
-                                P_primary, P_secondary, methods, get_single_best_method=True, 
-                                use_chisq=True, verbose=True):
-    """Compute O-C arrays, select best method, and refine periods.
-
-    Returns a dict with OC arrays, corrected periods, best indices, etc.
-    """
-
-    P_avg = (P_primary + P_secondary) / 2
-    
-    def _weighted_rms_and_coeffs(obs_arr, errs_arr):
-        cyc = np.round((np.array(obs_arr) - obs_arr[0]) / P_avg).astype(int)
-        try:
-            coeffs, covm = np.polyfit(cyc, obs_arr, 1, w=1 / errs_arr, cov=True)
-            uncert = np.sqrt(covm[0, 0])
-        except Exception:
-            coeffs, covm = np.polyfit(cyc, obs_arr, 1, w=1 / errs_arr, cov='unscaled')
-            uncert = np.sqrt(covm[0, 0]) #np.nan
-
-        fit = np.polyval(coeffs, cyc)
-        res = (obs_arr - fit)
-        red_chi2 = np.sum((res / errs_arr) ** 2) / (len(obs_arr) - 2)  if len(obs_arr) > 4 else None  # reduced chi-squared for linear fit
-        wrms = np.sqrt(np.sum(res ** 2 / errs_arr ** 2) / np.sum(1 / errs_arr ** 2)) * 24 * 60 # this gives the weighted RMS in minutes
-        return wrms, coeffs, uncert, cyc,res, red_chi2
-
-    pri_stds, pri_coeffs, pri_uncerts, pri_cyc, pri_res, pri_red_chi2 = [], [], [], [],[],[]
-    sec_stds, sec_coeffs, sec_uncerts, sec_cyc, sec_res, sec_red_chi2 = [], [], [], [],[],[]
-
-    for i in range(len(obs_pri)):
-        ws, co, un, cyc,resid, red_chi2 = _weighted_rms_and_coeffs(obs_pri[i], err_pri[i])
-        pri_stds.append(ws)
-        pri_coeffs.append(co)
-        pri_uncerts.append(un)
-        pri_cyc.append(cyc)
-        pri_res.append(resid)
-        pri_red_chi2.append(red_chi2)
-
-
-    for i in range(len(obs_sec)):
-        ws, co, un,cyc,resid, red_chi2 = _weighted_rms_and_coeffs(obs_sec[i], err_sec[i])
-        sec_stds.append(ws)
-        sec_coeffs.append(co)
-        sec_uncerts.append(un)
-        sec_cyc.append(cyc)
-        sec_res.append(resid)
-        sec_red_chi2.append(red_chi2)
-
-    if None in pri_red_chi2 or None in sec_red_chi2:
-        use_chisq = False
+def _select_oc_methods(pri_fits, sec_fits, methods, get_single_best_method, use_chisq):
+    def _select(stds, chi2):
+        # Preserve BATMAN as the preferred fallback by name, not position.
+        fallback = methods.index('batman') if 'batman' in methods else None
+        return select_best_index(stds, chi2_red=chi2 if use_chisq else None,
+                                 fallback_index=fallback)
 
     if get_single_best_method:
-        # Pool primary + secondary residuals per method into one weighted RMS so a
-        # single method index can be selected for both eclipse types.
-        # since pri and sec are used together not independently,
-        # small systematic offset between diff mthds for pri and sec impacts O-C interpretation
-        # (precession against method artifact). diff indices would be more adequate if treating
-        # pri/sec as unrelated timing measurements.
-        combined_stds = []
-        combined_red_chi2 = []
-        for i in range(len(methods)):
-            res_i = np.concatenate([pri_res[i], sec_res[i]])
-            err_i = np.concatenate([err_pri[i], err_sec[i]])
-            combined_stds.append(
-                np.sqrt(np.sum(res_i ** 2 / err_i ** 2) / np.sum(1 / err_i ** 2)) * 24 * 60
-            )
-            # dof: slope+intercept fit independently for primary and secondary (4 params total)
-            combined_red_chi2.append( (np.sum((res_i / err_i) ** 2) / (len(res_i) - 4)) if len(res_i) > 8 else None )
+        stds, chi2 = [], []
+        for pri, sec in zip(pri_fits, sec_fits):
+            if pri is None or sec is None:
+                stds.append(np.nan)
+                chi2.append(None)
+                continue
+            res = np.concatenate([pri['res'], sec['res']])
+            errs = np.concatenate([pri['errs'], sec['errs']])
+            stds.append(np.sqrt(np.sum(res**2 / errs**2) / np.sum(1 / errs**2)) * 24 * 60)
+            chi2.append(np.sum((res / errs)**2) / (len(res) - 4) if len(res) > 8 else None)
+        bi = _select(stds, chi2)
+        return bi, bi
 
-        bi = select_best_index(combined_stds, chi2_red=combined_red_chi2 if use_chisq else None)  # single best index for both primary and secondary
-        bi_pri = bi_sec = bi
-        if verbose:
-            print(f"\nBest combined method index: {bi} ({methods[bi]})")
-    else:
-        bi_pri = select_best_index(pri_stds, chi2_red=pri_red_chi2 if use_chisq else None)  # best index for primary method
-        bi_sec = select_best_index(sec_stds, chi2_red=sec_red_chi2 if use_chisq else None)  # best index for secondary method
-        if verbose:
-            print(f"\nBest primary method index: {bi_pri} ({methods[bi_pri]}), Best secondary method index: {bi_sec} ({methods[bi_sec]})")
+    def _select_one(fits):
+        return _select([fit['wrms'] if fit else np.nan for fit in fits],
+                       [fit['red_chi2'] if fit else None for fit in fits])
+
+    return _select_one(pri_fits), _select_one(sec_fits)
 
 
-    P_pri = pri_coeffs[bi_pri][0]
-    P_sec = sec_coeffs[bi_sec][0]
-    Pref  = (P_pri + P_sec) / 2
-
-    # choose either first observed time (or intercept from fit) as reference for both eclipse types
-    # this would make both O-C curves start close to zero, 
-    # and their slopes show the timing drift relative to first measured time as P changes
-    # Tref_pri = pri_coeffs[bi_pri][1]
-    # Tref_sec = sec_coeffs[bi_sec][1]
-    Tref_pri = obs_pri[bi_pri][0]  
-    Tref_sec = obs_sec[bi_sec][0] 
-
-    # use average Pref to get Calculated times for both eclipse types
-    calc_pri = Tref_pri + Pref * pri_cyc[bi_pri]
-    calc_sec = Tref_sec + Pref * sec_cyc[bi_sec]
-
-    OC_pri = (obs_pri[bi_pri] - calc_pri)*24*60
-    OC_sec = (obs_sec[bi_sec] - calc_sec)*24*60
-
-
-    primary_data = np.column_stack((obs_pri[bi_pri], err_pri[bi_pri], OC_pri, np.zeros_like(OC_pri)))
-    secondary_data = np.column_stack((obs_sec[bi_sec], err_sec[bi_sec], OC_sec, np.ones_like(OC_sec)))
-
+def _save_oc_data(tic_id, pri, sec, OC_pri, OC_sec):
+    primary_data = np.column_stack((pri['obs'], pri['errs'], OC_pri, np.zeros_like(OC_pri)))
+    secondary_data = np.column_stack((sec['obs'], sec['errs'], OC_sec, np.ones_like(OC_sec)))
     combined_data = np.vstack((primary_data, secondary_data))
     head = "eclipse_time,eclipse_time_err,OC,flag\nflag: 0=primary, 1=secondary"
     fmt = ['%.15f', '%.15f', '%.19f', '%d']
     out_dir = config.data_path(config.OC_TXT_DIR)
     os.makedirs(out_dir, exist_ok=True)
-    np.savetxt(os.path.join(out_dir, f'TIC{tic_id[4:]}_OCwErr_new.txt'), combined_data, fmt=fmt, delimiter=",", header=head)
+    np.savetxt(os.path.join(out_dir, f'TIC{tic_id[4:]}_OCwErr_new.txt'), combined_data,
+               fmt=fmt, delimiter=",", header=head)
 
-    plot_method_comparison(
-        tic_id, obs_pri, obs_sec, err_pri, err_sec, methods,
-        Tref_pri, Tref_sec, Pref, pri_stds, sec_stds, pri_red_chi2, sec_red_chi2,
-        best_index_primary=bi_pri, best_index_secondary=bi_sec,
-    )
 
-    return dict(
-        OC_pri_corr=OC_pri, OC_sec_corr=OC_sec,
-        P_primary_new=P_pri, P_secondary_new=P_sec,
-        Tref_pri=Tref_pri, Tref_sec=Tref_sec, Pref=Pref,
-        best_index_primary=bi_pri, best_index_secondary=bi_sec,
-        pri_uncerts=pri_uncerts, sec_uncerts=sec_uncerts,
-        pri_stds=pri_stds, sec_stds=sec_stds,
-        pri_red_chi2=pri_red_chi2, sec_red_chi2=sec_red_chi2,
-    )
+def _compute_oc(tic_id, obs_pri, obs_sec, err_pri, err_sec, P_primary, P_secondary,
+                methods, get_single_best_method, use_chisq, verbose, legacy=False):
+    methods = list(methods)
+    if not len(methods) == len(obs_pri) == len(obs_sec) == len(err_pri) == len(err_sec):
+        raise ValueError("Timing result arrays must align with methods.")
+    P_avg = (P_primary + P_secondary) / 2
+    if not np.isfinite(P_avg) or P_avg <= 0:
+        raise ValueError("Invalid reference orbital period.")
+    pri_fits = _collect_oc_fits(tic_id, obs_pri, err_pri, methods, P_avg, 'pri', verbose, legacy)
+    sec_fits = _collect_oc_fits(tic_id, obs_sec, err_sec, methods, P_avg, 'sec', verbose, legacy)
+    try:
+        bi_pri, bi_sec = _select_oc_methods(pri_fits, sec_fits, methods, get_single_best_method, use_chisq)
+    except ValueError as exc:
+        raise ValueError("No eligible timing method(s) for primary and secondary O-C fits.") from exc
+    if verbose:
+        print(f"\nBest primary method: {methods[bi_pri]}, "
+              f"Best secondary method: {methods[bi_sec]}")
+
+    pri, sec = pri_fits[bi_pri], sec_fits[bi_sec]
+    if legacy:
+        # Retain the original O-C-versus-time period correction in the legacy path.
+        mid_coeffs = (pri['coeffs'] + sec['coeffs']) / 2
+        P_pri = P_primary + (mid_coeffs - pri['coeffs'])[0] * P_primary
+        P_sec = P_secondary + (mid_coeffs - sec['coeffs'])[0] * P_secondary
+        OC_pri = (pri['obs'] - (pri['obs'][0] + pri['cyc'] * P_avg)
+                  - np.polyval(mid_coeffs, pri['obs'])) * 24 * 60
+        OC_sec = (sec['obs'] - (sec['obs'][0] + sec['cyc'] * P_avg)
+                  - np.polyval(mid_coeffs, sec['obs'])) * 24 * 60
+    else:
+        P_pri, P_sec = pri['coeffs'][0], sec['coeffs'][0]
+        Pref = (P_pri + P_sec) / 2
+        OC_pri = (pri['obs'] - (pri['obs'][0] + Pref * pri['cyc'])) * 24 * 60
+        OC_sec = (sec['obs'] - (sec['obs'][0] + Pref * sec['cyc'])) * 24 * 60
+
+    Pref = (P_pri + P_sec) / 2
+    Tref_pri, Tref_sec = pri['obs'][0], sec['obs'][0]
+    _save_oc_data(tic_id, pri, sec, OC_pri, OC_sec)
+    pri_stds = [fit['wrms'] if fit else np.nan for fit in pri_fits]
+    sec_stds = [fit['wrms'] if fit else np.nan for fit in sec_fits]
+    pri_uncerts = [fit['uncert'] if fit else np.nan for fit in pri_fits]
+    sec_uncerts = [fit['uncert'] if fit else np.nan for fit in sec_fits]
+    if legacy:
+        # The legacy uncertainty is an O-C slope in minutes per day, as before.
+        pri_uncerts = [err * 24 * 60 for err in pri_uncerts]
+        sec_uncerts = [err * 24 * 60 for err in sec_uncerts]
+    pri_red_chi2 = [fit['red_chi2'] if fit else None for fit in pri_fits]
+    sec_red_chi2 = [fit['red_chi2'] if fit else None for fit in sec_fits]
+    if not legacy:
+        try:
+            plot_method_comparison(tic_id, obs_pri, obs_sec, err_pri, err_sec, methods,
+                                   Tref_pri, Tref_sec, Pref, pri_stds, sec_stds, pri_red_chi2,
+                                   sec_red_chi2, best_index_primary=bi_pri, best_index_secondary=bi_sec)
+        except Exception as exc:
+            print(f"\t [WARNING] {tic_id}: method comparison plot failed: {exc}")
+
+    def _n_epochs(obs):
+        try:
+            return len(obs)
+        except TypeError:
+            return 0
+
+    return dict(OC_pri_corr=OC_pri, OC_sec_corr=OC_sec,
+                P_primary_new=P_pri, P_secondary_new=P_sec,
+                Tref_pri=Tref_pri, Tref_sec=Tref_sec, Pref=Pref,
+                best_index_primary=bi_pri, best_index_secondary=bi_sec,
+                pri_uncerts=pri_uncerts, sec_uncerts=sec_uncerts,
+                pri_stds=pri_stds, sec_stds=sec_stds,
+                pri_red_chi2=pri_red_chi2, sec_red_chi2=sec_red_chi2,
+                pri_n_epochs=[_n_epochs(obs) for obs in obs_pri],
+                sec_n_epochs=[_n_epochs(obs) for obs in obs_sec],
+                pri_eligible=[fit is not None for fit in pri_fits],
+                sec_eligible=[fit is not None for fit in sec_fits])
+
+
+def compute_oc_and_best_period_old(tic_id, obs_pri, obs_sec, err_pri, err_sec,
+                                   P_primary, P_secondary, methods, verbose=True,
+                                   get_single_best_method=True):
+    """Compute O-C using the legacy period correction and safe method selection."""
+    return _compute_oc(tic_id, obs_pri, obs_sec, err_pri, err_sec, P_primary, P_secondary,
+                       methods, get_single_best_method, False, verbose, legacy=True)
+
+
+def compute_oc_and_best_period_new(tic_id, obs_pri, obs_sec, err_pri, err_sec,
+                                   P_primary, P_secondary, methods, get_single_best_method=True,
+                                   use_chisq=True, verbose=True):
+    """Compute O-C arrays and refined periods from eligible timing series."""
+    return _compute_oc(tic_id, obs_pri, obs_sec, err_pri, err_sec, P_primary, P_secondary,
+                       methods, get_single_best_method, use_chisq, verbose)
 
 
 def compute_oc_and_best_period(tic_id, obs_pri, obs_sec, err_pri, err_sec,
-                                P_primary, P_secondary, methods, get_single_best_method=False, 
-                                use_old_func=False, use_chisq=True, verbose=True):
-    """ 
-    Compute 
-
-    Parameters
-    ----------
-    
-
-    """
+                               P_primary, P_secondary, methods, get_single_best_method=True,
+                               use_old_func=False, use_chisq=True, verbose=True):
+    """Compute O-C, selecting the same method for both eclipse types by default."""
     if use_old_func:
-        return compute_oc_and_best_period_old(tic_id, obs_pri, obs_sec, err_pri, err_sec, 
-                                P_primary, P_secondary, methods, verbose)
-    else:
-        return compute_oc_and_best_period_new(tic_id, obs_pri, obs_sec, err_pri, err_sec, 
-                                P_primary, P_secondary, methods, get_single_best_method,
-                                use_chisq=use_chisq, verbose=verbose)
+        return compute_oc_and_best_period_old(tic_id, obs_pri, obs_sec, err_pri, err_sec,
+                                              P_primary, P_secondary, methods, verbose,
+                                              get_single_best_method=get_single_best_method)
+    return compute_oc_and_best_period_new(tic_id, obs_pri, obs_sec, err_pri, err_sec,
+                                          P_primary, P_secondary, methods, get_single_best_method,
+                                          use_chisq=use_chisq, verbose=verbose)

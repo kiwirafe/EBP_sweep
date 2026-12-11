@@ -342,7 +342,7 @@ def format_ranges(arr):
     return ', '.join(f"{s}-{e}" if s != e else f"{s}" for s, e in ranges)
 
 
-def select_best_index(stds, chi2_red=None, floor=1e-2, chi2_band=(0.2, 5.0), fallback_index=4):
+def select_best_index(stds, chi2_red=None, floor=1e-2, chi2_band=(0.2, 5.0), fallback_index=None):
     """
     Select the best index based on the standard deviations.
 
@@ -367,7 +367,8 @@ def select_best_index(stds, chi2_red=None, floor=1e-2, chi2_band=(0.2, 5.0), fal
         (low, high) acceptable range for chi2_red, used only when chi2_red
         is given. Default is (0.2, 5.0).
     fallback_index : int, optional
-        Index to return if no standard deviation exceeds the floor. Default is 4.
+        Preferred valid index if no standard deviation exceeds the floor.
+        Default None selects the smallest finite scatter instead.
 
     Returns
     -------
@@ -375,20 +376,27 @@ def select_best_index(stds, chi2_red=None, floor=1e-2, chi2_band=(0.2, 5.0), fal
         Index of the best standard deviation.
     """
     stds = np.asarray(stds, dtype=float)
+    valid = np.flatnonzero(np.isfinite(stds) & (stds >= 0))
+    if not len(valid):
+        raise ValueError("No eligible timing method.")
+    ranked = valid[np.argsort(stds[valid], kind='stable')]
 
     if chi2_red is not None:
         chi2_red = np.asarray(chi2_red, dtype=float)
         lo, hi = chi2_band
-        for idx in np.argsort(stds):
+        for idx in ranked:
             if stds[idx] > floor and lo <= chi2_red[idx] <= hi:
-                return idx
-        # nothing well-calibrated -- fall back to precision-only selection below
+                return int(idx)
+        # Nothing well-calibrated -- fall back to precision-only selection.
 
-    for idx in np.argsort(stds):
+    for idx in ranked:
         if stds[idx] > floor:
-            return idx
+            return int(idx)
 
-    return fallback_index
+    if fallback_index in valid:
+        return int(fallback_index)
+    return int(ranked[0])
+
 
 def to_bjd_tdb(time_jd_utc, ra, dec, site_name):
     """Convert JD(UTC) observation times to BJD_TDB (barycentric-corrected).

@@ -1,9 +1,9 @@
 from pathlib import Path
 from datetime import datetime
+from contextlib import redirect_stdout, redirect_stderr
 import csv
-
-from EBP_sweep import config
-from EBP_sweep.pipeline import run_many
+import sys
+import traceback
 
 
 REFERENCE_PERIODS = {
@@ -51,15 +51,38 @@ QUALITY_BITMASK = "default"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-def main():
 
-    # Create a new folder for this experiment
-    run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = PROJECT_ROOT / "runs" / run_id
+class Tee:
+    """Write output to both the terminal and a log file."""
 
-    run_dir.mkdir(parents=True, exist_ok=False)
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, message):
+        for stream in self.streams:
+            stream.write(message)
+            stream.flush()
+
+        return len(message)
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.streams[0], name)
+
+
+def run_experiment(run_dir):
+
+    # Import after output redirection so that package
+    # initialization messages are also captured.
+    from EBP_sweep import config
+    from EBP_sweep.pipeline import run_many
 
     print(f"Run directory: {run_dir}")
+    print(f"Number of targets: {len(TIC_LIST)}")
+    print(f"Quality bitmask: {QUALITY_BITMASK}")
 
     summary = []
 
@@ -74,6 +97,7 @@ def main():
 
         print(f"\n{'=' * 50}")
         print(f"[{index}/{len(TIC_LIST)}] Processing {tic_id}")
+        print(f"Time: {datetime.now():%Y-%m-%d %H:%M:%S}")
         print(f"Output: {target_dir}")
         print(f"{'=' * 50}\n")
 
@@ -130,9 +154,10 @@ def main():
             )
 
             print(f"{tic_id}: failed")
+            print(f"Error: {row['error']}")
             print(f"Logs: {target_dir / 'Data'}")
 
-
+        # Compare detected periods against reference periods
         reference = REFERENCE_PERIODS[tic_id]
         row["P_reference"] = reference
         row["TLS_period_error_pct"] = None
@@ -147,20 +172,89 @@ def main():
         if row["status"] == "success":
             final_period = (row["P_primary"] + row["P_secondary"]) / 2
             row["final_period_error_pct"] = (abs(final_period - reference) / reference * 100)
-            
+
         summary.append(row)
 
         # Update summary after each target so partial results
         # are retained if the experiment is interrupted.
-        with open(run_dir / "summary.csv", "w", newline="", encoding="utf-8") as f:
+        with open( run_dir / "summary.csv", "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=list(row.keys()))
             writer.writeheader()
             writer.writerows(summary)
 
+    # Calculate experiment statistics
+    total = len(summary)
+    successful = sum(row["status"] == "success" for row in summary)
+    failed = total - successful
+    success_rate = successful / total * 100 if total else 0
+
+    print(f"\n{'=' * 50}")
+    print("EXPERIMENT SUMMARY")
+    print(f"{'=' * 50}")
+    print(f"Total targets: {total}")
+    print(f"Successful: {successful}")
+    print(f"Failed: {failed}")
+    print(f"Success rate: {success_rate:.2f}%")
+
+    if failed:
+        print("\nFailed targets:")
+        for row in summary:
+            if row["status"] == "failed":
+                print(f"  {row['tic_id']}: {row['error']}")
+
     print("\nBatch processing completed.")
     print(f"Results saved to: {run_dir}")
     print(f"Summary saved to: {run_dir / 'summary.csv'}")
+    print(f"Log saved to: {run_dir / 'output.log'}")
+
+
+def main():
+    start_time = datetime.now()
+
+    # Create a new folder for this experiment
+    run_id = start_time.strftime("%Y-%m-%d_%H-%M-%S")
+    run_dir = PROJECT_ROOT / "runs" / run_id
+
+    run_dir.mkdir(parents=True, exist_ok=False)
+
+    log_path = run_dir / "output.log"
+
+    # Capture both stdout and stderr while retaining
+    # normal terminal output.
+    with open(log_path, "w", encoding="utf-8", buffering=1) as log_file:
+        stdout_tee = Tee(sys.stdout, log_file)
+        stderr_tee = Tee(sys.stderr, log_file)
+
+        with (redirect_stdout(stdout_tee), redirect_stderr(stderr_tee)):
+            print(f"{'=' * 50}")
+            print("EBP_SWEEP BATCH EXPERIMENT")
+            print(f"{'=' * 50}")
+            print(f"Experiment started: {start_time}")
+            print(f"Log file: {log_path}")
+
+            try:
+                run_experiment(run_dir)
+            except KeyboardInterrupt:
+                print("\nExperiment interrupted by user.")
+                return 130
+            except Exception:
+                print("\nExperiment terminated unexpectedly.")
+                traceback.print_exc()
+                return 1
+
+            finally:
+                end_time = datetime.now()
+                elapsed_time = end_time - start_time
+
+                print(f"\n{'=' * 50}")
+                print(f"Experiment started: {start_time}")
+                print(f"Experiment ended: {end_time}")
+                print(f"Total elapsed time: {elapsed_time}")
+                print(f"Log file: {log_path}")
+                print(f"{'=' * 50}")
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
